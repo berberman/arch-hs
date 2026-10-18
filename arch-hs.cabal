@@ -171,9 +171,12 @@ executable arch-hs-rdepcheck
 
 executable arch-hs-plan
   import:         common-options
-  hs-source-dirs: plan
+  hs-source-dirs:
+    plan
+    diff
   main-is:        Main.hs
   other-modules:
+    Diff
     Plan
     Plan.Args
     Plan.Solver

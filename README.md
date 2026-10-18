@@ -550,6 +550,14 @@ dorebuild 'rebuild with dbus 1.3.4, network 3.2.0.0' `genrebuild -H haskell-dbus
 
 Blocked plans include the command too, so their updates can be tried manually. Plans with no version changes omit it.
 
+Add `--diff` to include an `arch-hs-diff` report for each package in the selected plan, including packages added by `--solve`:
+
+```sh
+$ arch-hs-plan --diff --solve aeson scientific
+```
+
+Each report compares the installed and planned versions' revision 0 Cabal files from the already loaded local index, showing metadata, dependency, and flag changes. New requirements are checked against the whole selected update set, including solver additions and the proposed GHC bundle, with repository versions used for dependencies outside the plan. Compiler conditionals use the installed compiler for the old version and the proposed compiler for the new version. Old requirements are checked against the installed repository versions. New packages without an installed version are labeled as such; missing or unparseable metadata is reported as an unchecked diff. These reports also appear for blocked plans and do not change version selection or the final status.
+
 The planner compares the latest Cabal revision with revision 0 for the chosen packages and their reverse dependencies, showing only dependencies whose check outcomes change. Range-only differences are hidden when both revisions pass, block, warn, or remain unchecked; adding or removing an already-satisfied dependency is also hidden. Changes between those outcomes, including whether a revision can be checked, remain visible. Version selection and the final status use the latest revision; revision 0 is shown for comparison.
 
 Existing repository incompatibilities are yellow `dep-old` or `rdep-old` warnings and do not block a plan. Missing metadata for existing reverse dependencies is reported as an unchecked warning. Newly introduced incompatibilities and missing or unparseable candidate metadata still block the plan.

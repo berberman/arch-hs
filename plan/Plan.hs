@@ -4,7 +4,7 @@
 {-# LANGUAGE TypeApplications #-}
 {-# LANGUAGE TupleSections #-}
 
-module Plan (PlanResult (..), PlanProblem (..), planUpdates, planIsReady, prettyPlanResult, comparePlanRevisions) where
+module Plan (PlanResult (..), PlanProblem (..), planUpdates, planIsReady, prettyPlanResult, comparePlanRevisions, comparePlanDiffs) where
 
 import Control.Monad (foldM, forM, forM_, unless)
 import Data.Foldable (toList)
@@ -14,6 +14,7 @@ import qualified Data.Map.Strict as Map
 import Data.Maybe (catMaybes, fromMaybe, isJust)
 import Data.Ord (Down (..))
 import qualified Data.Set as Set
+import Diff (cabalDiffWith)
 import Distribution.ArchHs.DepCheck (VersionedList, directDependencies)
 import Distribution.ArchHs.Exception
 import Distribution.ArchHs.ExtraDB (versionInExtra)
@@ -53,6 +54,7 @@ data PlanResult = PlanResult
     planWarnings :: [PlanProblem],
     plansTried :: Int,
     planToolchain :: Maybe Toolchain,
+    planDiffNotes :: [Doc AnsiStyle],
     planRevisionNotes :: [Doc AnsiStyle],
     planSearchNotes :: [Doc AnsiStyle]
   }
@@ -314,6 +316,7 @@ search releases solve installed choices = do
                       planWarnings = warnings,
                       plansTried = tried + 1,
                       planToolchain = cachedToolchain dependencies',
+                      planDiffNotes = [],
                       planRevisionNotes = [],
                       planSearchNotes = []
                     }
@@ -606,6 +609,7 @@ optimizePartial releases requested initial tried best = do
                       planWarnings = warnings,
                       plansTried = searched,
                       planToolchain = cachedToolchain finalDependencies,
+                      planDiffNotes = [],
                       planRevisionNotes = [],
                       planSearchNotes = []
                     }
@@ -1224,6 +1228,31 @@ revisionOwners extra plan = filter (\(name, _) -> name /= "ghc" || not (isJust $
 type RevisionRanges = Map.Map (DepSrc, PackageName) (VersionRange, String, Doc AnsiStyle)
 type RevisionView = Either MyException RevisionRanges
 
+comparePlanDiffs :: PlanEffects r => RawHackageDB -> PlanResult -> Sem r PlanResult
+comparePlanDiffs original plan = do
+  extra <- ask @ExtraDB
+  compiler <- ask @Version
+  let cache = (emptyDependencies extra) {cachedToolchain = planToolchain plan}
+      proposedCompiler = maybe compiler toolchainVersion $ planToolchain plan
+  reports <- forM (Map.toList $ planVersions plan) $ \(name, proposed) ->
+    case Map.lookup name $ planInstalled plan of
+      Nothing -> pure $ vsep
+        [ annMagneta "Package" <> colon <+> viaPretty name,
+          "Cabal diff unavailable: no installed version (new package)."
+        ]
+      Just installed -> do
+        compared <- localDependencyRecord $ try @MyException $ local @RawHackageDB (const original) $ do
+          before <- getCabalIncludingDeprecated name installed
+          after <- getCabalIncludingDeprecated name proposed
+          cabalDiffWith proposedCompiler "the update set" (availableVersion cache $ planVersions plan) name before after
+        pure $ case compared of
+          Right report -> report
+          Left err -> vsep
+            [ annMagneta "Package" <> colon <+> viaPretty name,
+              annYellow "unchecked diff:" <+> viaPretty installed <+> "->" <+> viaPretty proposed <> colon <+> viaShow err
+            ]
+  pure plan {planDiffNotes = reports}
+
 comparePlanRevisions :: PlanEffects r => RawHackageDB -> PlanResult -> Sem r PlanResult
 comparePlanRevisions original plan = do
   extra <- ask @ExtraDB
@@ -1342,6 +1371,7 @@ prettyPlanResult result@PlanResult {..} =
       <> (prettyWarning <$> planWarnings)
       <> [line <> vsep planSearchNotes | not $ null planSearchNotes]
       <> [line <> vsep planRevisionNotes | not $ null planRevisionNotes]
+      <> [line <> "Package diffs (revision 0):" <> line <> vsep (punctuate line planDiffNotes) | not $ null planDiffNotes]
       <> [ line <> "Rebuild command:" <> line
              <> ("dorebuild" <+> squotes ("rebuild with" <+> pretty (intercalate ", " updates))
                <+> ("`genrebuild -H"

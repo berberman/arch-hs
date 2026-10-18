@@ -12,6 +12,7 @@ data Options = Options
     optHackage :: HackageDBOptions,
     optSolve :: Bool,
     optDebug :: Bool,
+    optDiff :: Bool,
     optTargets :: [(PackageName, Maybe Version)]
   }
 
@@ -23,10 +24,11 @@ cmdOptions =
     <*> hackageDBOptionsParser
     <*> switch (long "solve" <> help "Expand to blocking dependencies and reverse dependencies, minimizing release steps; supplied versions are minimums")
     <*> switch (long "debug" <> help "Show solver progress and metadata checks on stderr")
+    <*> switch (long "diff" <> help "Show arch-hs-diff reports from installed to planned versions using revision 0")
     <*> some (strArgument (metavar "TARGET [VERSION]..."))
   where
-    makeOptions flags extra hackage solve debug targets =
-      Options flags extra hackage solve debug <$> parsePackageTargets targets
+    makeOptions flags extra hackage solve debug diff targets =
+      Options flags extra hackage solve debug diff <$> parsePackageTargets targets
 
 runArgsParser :: IO Options
 runArgsParser = do

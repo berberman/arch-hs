@@ -4,12 +4,14 @@
 module Diff
   ( CabalSource (..),
     diffCabal,
+    cabalDiff,
+    cabalDiffWith,
     inRange,
   )
 where
 
 import Data.Algorithm.Diff
-import Control.Monad (unless)
+import Control.Monad (forM, unless)
 import qualified Data.ByteString as BS
 import qualified Data.ByteString.Lazy as LBS
 import qualified Data.Conduit.Tar as Tar
@@ -98,15 +100,36 @@ getCabalsFromSource name a b =
 diffCabal :: Members [KnownGHCVersion, ExtraEnv, FlagAssignmentsEnv, WithMyErr, Trace, DependencyRecord, Reader CabalSource, Embed IO] r => PackageName -> Version -> Version -> Sem r ()
 diffCabal name a b = do
   (ga, gb) <- getCabalsFromSource name a b
+  report <- cabalDiff name ga gb
+  embed $ putDoc $ report <> line
+
+cabalDiff :: Members [KnownGHCVersion, ExtraEnv, FlagAssignmentsEnv, WithMyErr, Trace, DependencyRecord] r => PackageName -> GenericPackageDescription -> GenericPackageDescription -> Sem r (Doc AnsiStyle)
+cabalDiff name before after = do
+  compiler <- ask @Version
+  let repositoryVersion dependency = inRange (dependency, anyVersion) <&> \case
+        Left _ -> Nothing
+        Right (_, _, version, _) -> Just version
+  cabalDiffWith compiler ppExtra repositoryVersion name before after
+
+cabalDiffWith ::
+  Members [KnownGHCVersion, ExtraEnv, FlagAssignmentsEnv, WithMyErr, Trace, DependencyRecord] r =>
+  Version ->
+  Doc AnsiStyle ->
+  (PackageName -> Sem r (Maybe Version)) ->
+  PackageName ->
+  GenericPackageDescription ->
+  GenericPackageDescription ->
+  Sem r (Doc AnsiStyle)
+cabalDiffWith compiler proposedSource resolve name ga gb = do
   let pa = packageDescription ga
       pb = packageDescription gb
       fa = genPackageFlags ga
       fb = genPackageFlags gb
   (ba, ma) <- directDependencies ga
-  (bb, mb) <- directDependencies gb
-  queryb <- lookupDiffExtra ba bb
-  querym <- lookupDiffExtra ma mb
-  embed . putDoc $
+  (bb, mb) <- local @Version (const compiler) $ directDependencies gb
+  queryb <- lookupDiffExtra proposedSource resolve ba bb
+  querym <- lookupDiffExtra proposedSource resolve ma mb
+  pure $
     vsep
       [ annMagneta "Package" <> colon <+> viaPretty name,
         ver pa pb,
@@ -119,7 +142,6 @@ diffCabal name a b = do
         querym,
         flags name fa fb
       ]
-      <> line
 
 diffTerm :: String -> (a -> String) -> a -> a -> Doc AnsiStyle
 diffTerm s f a b =
@@ -141,12 +163,13 @@ url = diffTerm "URL" getUrl
 lic :: PackageDescription -> PackageDescription -> Doc AnsiStyle
 lic = diffTerm "License" (prettyShow . license)
 
-lookupDiffExtra :: Members [ExtraEnv, WithMyErr] r => VersionedList -> VersionedList -> Sem r (Doc AnsiStyle)
-lookupDiffExtra va vb = do
+lookupDiffExtra :: Members [ExtraEnv, WithMyErr] r => Doc AnsiStyle -> (PackageName -> Sem r (Maybe Version)) -> VersionedList -> VersionedList -> Sem r (Doc AnsiStyle)
+lookupDiffExtra proposedSource resolve va vb = do
   let diff = getGroupedDiff va vb
       diffOld = mconcat $ unDiff <$> filterFirstDiff diff
       diffNew = mconcat $ unDiff <$> filterSecondDiff diff
       annF b = if b then annGreen else annRed
+      source proposed = if proposed then proposedSource else ppExtra
       pp b (Right (name, range, v, False)) =
         Just $
           dquotes (annF b $ viaPretty name)
@@ -154,7 +177,7 @@ lookupDiffExtra va vb = do
             <+> parens (annF b $ viaPretty range)
             <> comma
             <+> "but"
-            <+> ppExtra
+            <+> source b
             <+> "provides"
             <+> parens (annF b $ viaPretty v)
             <> dot
@@ -166,11 +189,15 @@ lookupDiffExtra va vb = do
             <+> parens (annF b $ viaPretty range)
             <> comma
             <+> "but"
-            <+> ppExtra
+            <+> source b
             <+> "does not provide this package"
             <> dot
 
-  new <- fmap (pp True) <$> mapM inRange diffNew
+  new <- forM diffNew $ \(name, range) -> do
+    actual <- resolve name
+    pure $ pp True $ case actual of
+      Nothing -> Left (name, range)
+      Just version -> Right (name, range, version, withinRange version range)
   old <- fmap (pp False) <$> mapM inRange diffOld
   return $ vsep [cat $ catMaybes old, cat $ catMaybes new]
 

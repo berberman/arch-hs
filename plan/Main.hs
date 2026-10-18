@@ -53,7 +53,12 @@ main = Exception.handle @Exception.IOException (\err -> printError (viaShow err)
       $ do
         planned <- planUpdates releases optSolve optTargets
         tracePlan "Comparing Cabal revisions for the selected plan..."
-        traverse (comparePlanRevisions original) planned
+        revised <- traverse (comparePlanRevisions original) planned
+        if optDiff
+          then do
+            tracePlan "Comparing installed and planned Cabal files..."
+            traverse (comparePlanDiffs original) revised
+          else pure revised
   case result of
     Left err -> printError (viaShow err) >> exitFailure
     Right (Left err) -> printError (pretty err) >> exitFailure

@@ -95,6 +95,7 @@ spec = describe "coordinated update planner" $ do
       Success (Right options) -> do
         Args.optSolve options `shouldBe` True
         Args.optDebug options `shouldBe` False
+        Args.optDiff options `shouldBe` False
         Args.optTargets options `shouldBe` [(name "alpha", Just $ version "2.0"), (name "bravo", Nothing)]
       _ -> expectationFailure "expected planner arguments to parse"
 
@@ -104,6 +105,13 @@ spec = describe "coordinated update planner" $ do
         Args.optDebug options `shouldBe` True
         Args.optSolve options `shouldBe` True
       _ -> expectationFailure "expected debug arguments to parse"
+
+  it "parses package diffs with solve mode" $
+    case execParserPure defaultPrefs (info Args.cmdOptions mempty) ["--diff", "--solve", "alpha"] of
+      Success (Right options) -> do
+        Args.optDiff options `shouldBe` True
+        Args.optSolve options `shouldBe` True
+      _ -> expectationFailure "expected diff arguments to parse"
 
   it "keeps diagnostics silent by default" $ do
     output <- capturePlanTrace False
@@ -145,6 +153,156 @@ spec = describe "coordinated update planner" $ do
       output `shouldNotContain` "Rebuild command:"
       output `shouldNotContain` "dorebuild"
       output `shouldNotContain` "genrebuild"
+
+  describe "package diffs" $ do
+    it "omits diffs by default" $ do
+      result <- runPlan False [("alpha", Just "2.0")] [("alpha", [], [("2.0", [])])]
+      length (Plan.planDiffNotes result) `shouldBe` 0
+      show (Plan.prettyPlanResult result) `shouldNotContain` "Package diffs"
+
+    it "includes metadata, dependency, and flag reports for every requested package" $ do
+      let specs =
+            [ ("alpha", [],
+                [("1.0", ["synopsis: Old synopsis", "license: BSD3", "homepage: https://example.org/old"]),
+                 ("2.0", ["synopsis: New synopsis", "license: MIT", "homepage: https://example.org/new", "flag debug", "  default: False"] <> lib ["bravo >=1"])]),
+              ("bravo", [], [])
+            ]
+          (extra, raw) = fixture specs
+      planned <- runPlan False [("alpha", Just "2.0"), ("bravo", Just "1.0")] specs
+      result <- runPlanDiffs Map.empty extra raw planned
+      assertWorking result [("alpha", "2.0"), ("bravo", "1.0")]
+      length (Plan.planDiffNotes result) `shouldBe` 2
+      let output = show $ Plan.prettyPlanResult result
+      output `shouldContain` "Package diffs (revision 0):"
+      output `shouldContain` "Package: alpha\n- Version: 1.0\n+ Version: 2.0"
+      output `shouldContain` "- Synopsis: Old synopsis\n+ Synopsis: New synopsis"
+      output `shouldContain` "- License: BSD-3-Clause\n+ License: MIT"
+      output `shouldContain` "- URL: https://example.org/old\n+ URL: https://example.org/new"
+      output `shouldContain` "Depends:\n  + bravo  >=1"
+      output `shouldContain` "MakeDepends:\n  []"
+      output `shouldContain` "Flags:\n  + alpha"
+      output `shouldContain` "Package: bravo\nVersion: 1.0"
+      last (lines output) `shouldContain` "dorebuild 'rebuild with alpha 2.0'"
+
+    it "resolves diff requirements against the solver's whole selected set" $ do
+      let specs =
+            [ ("alpha", [], [("2.0", lib ["bravo >=2"])]),
+              ("bravo", [], [("1.1", []), ("2.0", []), ("3.0", [])]),
+              ("charlie", [], [])
+            ]
+          (extra, raw) = fixture specs
+      planned <- runPlan True [("alpha", Just "2.0")] specs
+      result <- runPlanDiffs Map.empty extra raw planned
+      assertWorking result [("alpha", "2.0"), ("bravo", "2.0")]
+      length (Plan.planDiffNotes result) `shouldBe` 2
+      let output = show $ Plan.prettyPlanResult result
+      output `shouldContain` "Package: bravo\n- Version: 1.0\n+ Version: 2.0"
+      output `shouldNotContain` "is required to be in range"
+      output `shouldNotContain` "Package: charlie"
+
+    forM_ ["2.1.6", "2.1.7"] $ \release ->
+      it ("resolves happy's exact happy-lib " <> release <> " requirement in the same plan") $ do
+        let specs =
+              [ ("happy-lib", [], [("2.1.6", []), ("2.1.7", [])]),
+                ("happy", ["happy-lib"], [("1.0", lib ["happy-lib <2"]), ("2.1.6", lib ["happy-lib ==2.1.6"]), ("2.1.7", lib ["happy-lib ==2.1.7"])])
+              ]
+            (extra, raw) = fixture specs
+        planned <- runPlan True [("happy-lib", Just release)] specs
+        result <- runPlanDiffs Map.empty extra raw planned
+        assertWorking result [("happy", release), ("happy-lib", release)]
+        let output = show $ Plan.prettyPlanResult result
+        output `shouldContain` ("+ happy-lib  ==" <> release)
+        output `shouldNotContain` "is required to be in range"
+
+    it "reports unmet requirements using the planned dependency version" $ do
+      let specs = [("alpha", [], [("2.0", lib ["bravo >=3"])]), ("bravo", [], [("2.0", [])])]
+          (extra, raw) = fixture specs
+      planned <- runPlan False [("alpha", Just "2.0"), ("bravo", Just "2.0")] specs
+      result <- runPlanDiffs Map.empty extra raw planned
+      assertBlocked result "dep: alpha requires bravo >=3"
+      let output = show $ Plan.prettyPlanResult result
+      output `shouldContain` "but the update set provides (2.0)"
+      output `shouldNotContain` "provides (1.0)"
+
+    it "uses the planned compiler and bundled libraries for new requirements" $ do
+      let (extra, raw) = toolchainFixture
+            [("alpha", [], [("1.0", lib ["base ==1.0"]), ("2.0", ["library", "  if impl(ghc >=9.6.7)", "    build-depends: base ==2.0", "  else", "    build-depends: missing >=1"])])]
+      planned <- requireResult =<< runDBWithToolchains toolchainReleases Nothing Map.empty False [("ghc", Nothing), ("alpha", Just "2.0")] extra raw
+      result <- runPlanDiffs Map.empty extra raw planned
+      assertWorking result [("alpha", "2.0"), ("ghc", "9.6.7")]
+      let output = unlines $ show <$> Plan.planDiffNotes result
+      output `shouldContain` "- base  ==1.0\n  + base  ==2.0"
+      output `shouldNotContain` "missing"
+      output `shouldNotContain` "is required to be in range"
+
+    it "compares revision 0 without changing the latest revision's plan" $ do
+      let specs synopsis range =
+            [("alpha", [], [("2.0", ["synopsis: " <> synopsis] <> lib ["bravo " <> range])]), ("bravo", [], [])]
+          latest = specs "Latest synopsis" ">=1"
+          (extra, _) = fixture latest
+          (_, original) = fixture $ specs "Original synopsis" ">=2"
+      planned <- runRevisionPlan False [("alpha", Just "2.0")] latest (specs "Original synopsis" ">=2")
+      result <- runPlanDiffs Map.empty extra original planned
+      assertWorking result [("alpha", "2.0")]
+      let output = show $ Plan.prettyPlanResult result
+      output `shouldContain` "+ Synopsis: Original synopsis"
+      output `shouldNotContain` "Latest synopsis"
+      output `shouldContain` "Depends:\n  + bravo  >=2"
+      length (Plan.planRevisionNotes result) `shouldBe` length (Plan.planRevisionNotes planned)
+      Plan.plansTried result `shouldBe` Plan.plansTried planned
+
+    it "honors assigned flags when comparing dependencies" $ do
+      let (extra, raw) = fixture
+            [ ("alpha", [], [("2.0", ["flag relaxed", "  default: False", "library", "  if flag(relaxed)", "    build-depends: bravo >=1", "  else", "    build-depends: bravo >=2"])]),
+              ("bravo", [], [])
+            ]
+          flags = Map.singleton (name "alpha") $ mkFlagAssignment [(mkFlagName "relaxed", True)]
+      planned <- requireResult =<< runDBWithFlags flags False [("alpha", Just "2.0")] extra raw
+      result <- runPlanDiffs flags extra raw planned
+      let output = show $ Plan.prettyPlanResult result
+      output `shouldContain` "Depends:\n  + bravo  >=1"
+      output `shouldNotContain` "bravo  >=2"
+
+    it "keeps diffs available for blocked plans" $ do
+      let specs = [("alpha", [], [("2.0", lib ["bravo >=2"])]), ("bravo", [], [])]
+          (extra, raw) = fixture specs
+      planned <- runPlan False [("alpha", Just "2.0")] specs
+      result <- runPlanDiffs Map.empty extra raw planned
+      assertBlocked result "dep: alpha requires bravo >=2"
+      let output = show $ Plan.prettyPlanResult result
+      output `shouldContain` "Package: alpha\n- Version: 1.0\n+ Version: 2.0"
+      output `shouldContain` "but the update set provides (1.0)"
+
+    it "labels new packages without inventing an installed baseline" $ do
+      let (extra, raw) = fixture
+            [("alpha", [], [("2.0", lib ["bravo >=2"])]), ("bravo", [], [("2.0", [])])]
+          installed = Map.delete (toArchLinuxName $ name "bravo") extra
+      planned <- requireResult =<< runDB True [("alpha", Just "2.0")] installed raw
+      result <- runPlanDiffs Map.empty installed raw planned
+      assertWorking result [("alpha", "2.0"), ("bravo", "2.0")]
+      let output = show $ Plan.prettyPlanResult result
+      output `shouldContain` "Package: bravo\nCabal diff unavailable: no installed version (new package)."
+      output `shouldNotContain` "does not provide this package"
+
+    forM_ [("1.0", "installed"), ("2.0", "planned")] $ \(release, label) ->
+      it ("reports unparseable " <> label <> " metadata and continues with other packages") $ do
+        let specs = [("alpha", [], [("2.0", [])]), ("bravo", [], [("2.0", [])])]
+            (extra, _) = fixture specs
+            (_, original) = fixture [("alpha", [], [(release, ["cabal-version: 99.0"])]), ("bravo", [], [("2.0", [])])]
+        planned <- runPlan False [("alpha", Just "2.0"), ("bravo", Just "2.0")] specs
+        result <- runPlanDiffs Map.empty extra original planned
+        assertWorking result [("alpha", "2.0"), ("bravo", "2.0")]
+        let output = show $ Plan.prettyPlanResult result
+        output `shouldContain` ("unchecked diff: 1.0 -> 2.0: Unable to parse \"alpha\" " <> release)
+        output `shouldContain` "Package: bravo\n- Version: 1.0\n+ Version: 2.0"
+
+    it "reports missing metadata without changing plan readiness" $ do
+      let specs = [("alpha", [], [("2.0", [])])]
+          (extra, _) = fixture specs
+      planned <- runPlan False [("alpha", Just "2.0")] specs
+      result <- runPlanDiffs Map.empty extra Map.empty planned
+      assertWorking result [("alpha", "2.0")]
+      show (Plan.prettyPlanResult result) `shouldContain` "unchecked diff: 1.0 -> 2.0: Unable to find \"alpha\""
 
   describe "revision comparisons" $ do
     it "shows original candidate failures without changing a successful latest plan" $ do
@@ -1400,6 +1558,21 @@ runRevisionPlan solve targets latest original = do
   let (extra, raw) = fixture latest
       (_, revision0) = fixture original
   requireResult =<< runDBWithRevisions (Just revision0) Map.empty solve targets extra raw
+
+runPlanDiffs :: FlagAssignments -> ExtraDB -> RawHackage.HackageDB -> Plan.PlanResult -> IO Plan.PlanResult
+runPlanDiffs flags extra original planned = do
+  result <-
+    runM
+      . runError @MyException
+      . evalState (Map.empty :: Map.Map PackageName [VersionRange])
+      . ignoreTrace
+      . runReader flags
+      . runReader (version "9.6.6")
+      . runReader original
+      . runReader (Hackage.parseDB original)
+      . runReader extra
+      $ Plan.comparePlanDiffs original planned
+  requireResult $ Right <$> result
 
 runDB :: Bool -> [(String, Maybe String)] -> ExtraDB -> RawHackage.HackageDB -> IO (Either MyException (Either String Plan.PlanResult))
 runDB = runDBWithFlags Map.empty

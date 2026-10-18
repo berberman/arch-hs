@@ -3,6 +3,10 @@
 `arch-hs` uses [PVP Versioning][1].
 The changelog is available [on GitHub][2].
 
+## Unreleased
+
+- Add `arch-hs-plan --diff` to show `arch-hs-diff` reports for every package in the selected plan, including solver additions, using local revision 0 Cabal files and resolving new requirements against the whole planned update set and GHC toolchain
+
 ## 0.16.2
 
 - Show `arch-hs-diff` metadata, dependency, and flag changes together in the existing report, with `-`/`+` markers and unchanged entries shown once, while retaining repository dependency checks
