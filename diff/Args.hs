@@ -37,7 +37,7 @@ cmdOptions =
       ( long "online"
           <> help "Download cabal files from Hackage instead of reading the local Hackage index"
       )
-    <*> argument optPackageNameReader (metavar "TARGET")
+    <*> argument optPackageNameReader (metavar "TARGET" <> help "Hackage or Arch package name")
     <*> argument optVersionReader (metavar "VERSION_A")
     <*> argument optVersionReader (metavar "VERSION_B")
 

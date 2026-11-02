@@ -25,7 +25,7 @@ cmdOptions =
     <*> switch (long "solve" <> help "Expand to blocking dependencies and reverse dependencies, minimizing release steps; supplied versions are minimums")
     <*> switch (long "debug" <> help "Show solver progress and metadata checks on stderr")
     <*> switch (long "diff" <> help "Show arch-hs-diff reports from installed to planned versions using revision 0")
-    <*> some (strArgument (metavar "TARGET [VERSION]..."))
+    <*> some (strArgument (metavar "TARGET [VERSION]..." <> help "Hackage or Arch package names, each with an optional version"))
   where
     makeOptions flags extra hackage solve debug diff targets =
       Options flags extra hackage solve debug diff <$> parsePackageTargets targets

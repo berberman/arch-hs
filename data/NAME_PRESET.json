@@ -7,6 +7,7 @@
   "bnfc": "BNFC",
   "c2hs": "c2hs",
   "haskell-cabal": "Cabal",
+  "haskell-cabal-syntax": "Cabal-syntax",
   "cabal-install": "cabal-install",
   "cabal-fmt": "cabal-fmt",
   "cabal-plan": "cabal-plan",

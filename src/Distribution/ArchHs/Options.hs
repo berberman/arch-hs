@@ -39,15 +39,16 @@ import Distribution.ArchHs.ExtraDB
 import Distribution.ArchHs.FilesDB
 import Distribution.ArchHs.Hackage
 import Distribution.ArchHs.Internal.Prelude
+import Distribution.ArchHs.Name (resolvePackageName)
 import Distribution.ArchHs.PP
 import Distribution.ArchHs.Types
 import Options.Applicative.Simple
 
--- Each package may be followed by a candidate version.
+-- Each Hackage or Arch package name may be followed by a candidate version.
 parsePackageTargets :: [String] -> Either String [(PackageName, Maybe Version)]
 parsePackageTargets [] = Right []
 parsePackageTargets (target : rest) =
-  case simpleParsec target of
+  case resolvePackageName . unPackageName <$> simpleParsec target of
     Nothing -> Left $ "Invalid target package name: " <> target
     Just name -> case rest of
       version : remaining | Just candidate <- simpleParsec version ->
@@ -213,12 +214,12 @@ optFlagAssignmentParser =
       long "flag"
         <> metavar "package_name:flag_name:true|false"
         <> short 'f'
-        <> help "A sinlge flag assignment for a package - e.g. inline-c:gsl-example:true"
+        <> help "A single flag assignment for a Hackage or Arch package name - e.g. inline-c:gsl-example:true"
 
 toFlagAssignment :: [(String, String, Bool)] -> Map.Map PackageName FlagAssignment
 toFlagAssignment xs =
   Map.map toAssignment $
-    foldr (\(name, fname, fvalue) acc -> Map.insertWith (<>) (mkPackageName name) [(mkFlagName fname, fvalue)] acc) Map.empty xs
+    foldr (\(name, fname, fvalue) acc -> Map.insertWith (<>) (resolvePackageName name) [(mkFlagName fname, fvalue)] acc) Map.empty xs
   where
     toAssignment = foldr (\(fname, fvalue) acc -> insertFlagAssignment fname fvalue acc) (mkFlagAssignment [])
 
@@ -234,7 +235,7 @@ optVersionReader =
         _ -> Left $ "Failed to parse version: " <> s
     )
 
--- | Read a 'PackageName'
--- This function never fails, because it just wraps the input string with 'mkPackageName'.
+-- | Read a Hackage or Arch package name as a Hackage 'PackageName'.
+-- This function never fails; it does not validate syntax or package existence.
 optPackageNameReader :: ReadM PackageName
-optPackageNameReader = eitherReader $ Right . mkPackageName
+optPackageNameReader = eitherReader $ Right . resolvePackageName

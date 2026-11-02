@@ -25,7 +25,7 @@ import Distribution.ArchHs.ExtraDB (loadExtraDBFFI)
 #endif
 import Distribution.ArchHs.Hackage (getCabalIncludingDeprecated, getNewerVersions, loadHackageDBsWithRevisions, loadRawHackageDB, loadRawHackageRevisions)
 import Distribution.ArchHs.Name (ghcProvidedPackages, isGHCLibs, isHaskellPackage, toArchLinuxName, toHackageName)
-import Distribution.ArchHs.Options (ParserResult (..), defaultPrefs, execParserPure, info)
+import Distribution.ArchHs.Options (ParserResult (..), argument, defaultPrefs, execParserPure, info, optFlagAssignmentParser, optPackageNameReader)
 import Distribution.ArchHs.PP (AnsiStyle, Doc)
 import qualified Distribution.ArchHs.PkgBuild as PkgBuild
 import Distribution.ArchHs.PkgDesc (parseDescEntry)
@@ -36,6 +36,7 @@ import qualified Distribution.Hackage.DB.Unparsed as RawHackage
 import Distribution.Package (packageName, packageVersion)
 import Distribution.PackageDescription (GenericPackageDescription, packageDescription)
 import Distribution.Parsec (simpleParsec)
+import Distribution.Types.Flag (lookupFlagAssignment, mkFlagName)
 import Distribution.Types.PackageName (PackageName, mkPackageName, unPackageName)
 import Distribution.Types.Version (Version)
 import Distribution.Types.VersionRange (VersionRange, anyVersion)
@@ -94,6 +95,36 @@ main = hspec $ do
     it "retains the 0BSD license mapping across Cabal-syntax versions" $
       PkgBuild.mapLicense <$> simpleParsec "0BSD" `shouldBe` Just Arch.N_0BSD
 
+  describe "package name arguments" $ do
+    forM_
+      [ ("aeson", "aeson"),
+        ("haskell-aeson", "aeson"),
+        ("QuickCheck", "QuickCheck"),
+        ("haskell-quickcheck", "QuickCheck"),
+        ("haskell-cabal-syntax", "Cabal-syntax"),
+        ("shellcheck", "ShellCheck"),
+        ("ShellCheck", "ShellCheck"),
+        ("agda", "Agda"),
+        ("ghc", "ghc"),
+        ("haskell-src-exts", "haskell-src-exts"),
+        ("haskell-gi", "haskell-gi"),
+        ("my-new-package", "my-new-package")
+      ] $ \(input, expected) ->
+        it ("resolves " <> input <> " as " <> expected) $
+          case execParserPure defaultPrefs (info (argument optPackageNameReader mempty) mempty) [input] of
+            Success name -> name `shouldBe` mkPackageName expected
+            _ -> expectationFailure "expected a package name"
+
+    it "merges flag assignments under the resolved name with the same precedence" $
+      case execParserPure defaultPrefs (info optFlagAssignmentParser mempty)
+        ["--flag", "haskell-quickcheck:first:false", "--flag", "QuickCheck:second:true", "--flag", "QuickCheck:first:true"] of
+        Success flags -> do
+          Map.keys flags `shouldBe` [mkPackageName "QuickCheck"]
+          let assignment = flags Map.! mkPackageName "QuickCheck"
+          lookupFlagAssignment (mkFlagName "first") assignment `shouldBe` Just False
+          lookupFlagAssignment (mkFlagName "second") assignment `shouldBe` Just True
+        _ -> expectationFailure "expected flag assignments"
+
   describe "reverse dependency target arguments" $ do
     forM_
       [ (["aeson"], [("aeson", Nothing)]),
@@ -101,14 +132,16 @@ main = hspec $ do
         (["aeson", "text"], [("aeson", Nothing), ("text", Nothing)]),
         (["aeson", "3.0", "text", "2.1"], [("aeson", Just "3.0"), ("text", Just "2.1")]),
         (["aeson", "text", "2.1"], [("aeson", Nothing), ("text", Just "2.1")]),
-        (["aeson", "3.0", "text"], [("aeson", Just "3.0"), ("text", Nothing)])
+        (["aeson", "3.0", "text"], [("aeson", Just "3.0"), ("text", Nothing)]),
+        (["haskell-aeson", "3.0", "QuickCheck", "shellcheck", "0.10"], [("aeson", Just "3.0"), ("QuickCheck", Nothing), ("ShellCheck", Just "0.10")]),
+        (["haskell-src-exts", "haskell-diff", "1.0"], [("haskell-src-exts", Nothing), ("Diff", Just "1.0")])
       ] $ \(args, expected) ->
         it ("parses " <> unwords args) $
           case execParserPure defaultPrefs (info RDepArgs.cmdOptions mempty) args of
             Success (Right opts) ->
               RDepArgs.optTargets opts `shouldBe` [(mkPackageName name, parseVersion <$> version) | (name, version) <- expected]
             _ -> expectationFailure "expected valid targets"
-    forM_ [[], ["3.0"], ["aeson", "3.0", "2.1"], ["aeson", "3..0"]] $ \args ->
+    forM_ [[], ["3.0"], ["aeson", "3.0", "2.1"], ["aeson", "3..0"], ["haskell-"], ["haskell-aeson", "3..0"]] $ \args ->
       it ("rejects " <> show args) $
         case execParserPure defaultPrefs (info RDepArgs.cmdOptions mempty) args of
           Success (Right _) -> expectationFailure "expected invalid targets"

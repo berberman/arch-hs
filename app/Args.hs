@@ -97,7 +97,7 @@ cmdOptions =
         ( long "no-skip-missing"
             <> help "Try to package if the dependent of this package exist whereas this package does not"
         )
-      <*> argument optPackageNameReader (metavar "TARGET")
+      <*> argument optPackageNameReader (metavar "TARGET" <> help "Hackage or Arch package name")
   where
     mkOptions hackage (extra, files) =
       Options hackage extra files

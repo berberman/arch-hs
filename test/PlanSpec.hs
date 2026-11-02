@@ -106,6 +106,15 @@ spec = describe "coordinated update planner" $ do
         Args.optSolve options `shouldBe` True
       _ -> expectationFailure "expected debug arguments to parse"
 
+  it "resolves mixed Arch and Hackage targets and flags in solve mode" $
+    case execParserPure defaultPrefs (info Args.cmdOptions mempty)
+      ["--solve", "--flag", "haskell-quickcheck:example:true", "haskell-aeson", "2.2.3.0", "QuickCheck", "shellcheck", "haskell-src-exts", "ghc"] of
+      Success (Right options) -> do
+        Args.optTargets options `shouldBe`
+          [(name "aeson", Just $ version "2.2.3.0"), (name "QuickCheck", Nothing), (name "ShellCheck", Nothing), (name "haskell-src-exts", Nothing), (name "ghc", Nothing)]
+        Args.optFlags options `shouldBe` Map.singleton (name "QuickCheck") (mkFlagAssignment [(mkFlagName "example", True)])
+      _ -> expectationFailure "expected mixed package names to parse"
+
   it "parses package diffs with solve mode" $
     case execParserPure defaultPrefs (info Args.cmdOptions mempty) ["--diff", "--solve", "alpha"] of
       Success (Right options) -> do

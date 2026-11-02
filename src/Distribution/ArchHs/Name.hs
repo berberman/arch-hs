@@ -45,6 +45,7 @@ module Distribution.ArchHs.Name
     HasMyName (..),
     toArchLinuxName,
     toHackageName,
+    resolvePackageName,
     isHaskellPackage,
     isGHCLibs,
     ghcProvidedPackages,
@@ -156,6 +157,16 @@ toArchLinuxName = mToArchLinuxName . toArchLinuxRep
 -- | Convert @n@ to 'PackageName'.
 toHackageName :: HasMyName n => n -> PackageName
 toHackageName = mToHackageName . toHackageRep
+
+-- | Accept either a Hackage name or an Arch package name from user input.
+-- The preset preserves names such as @haskell-src-exts@ and restores Hackage
+-- capitalization before the usual @haskell-@ prefix is removed.
+resolvePackageName :: String -> PackageName
+resolvePackageName name
+  | isHaskellPackage archName = toHackageName archName
+  | otherwise = mkPackageName name
+  where
+    archName = ArchLinuxName name
 
 -- | Check if a package in archlinux extra repo is haskell package.
 --

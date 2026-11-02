@@ -5,6 +5,8 @@ The changelog is available [on GitHub][2].
 
 ## Unreleased
 
+- Accept Arch package names alongside Hackage names in `arch-hs`, `arch-hs-plan`, `arch-hs-diff`, and `arch-hs-rdepcheck` targets and `--flag` assignments, using the existing name preset
+
 - Add `arch-hs-plan --diff` to show `arch-hs-diff` reports for every package in the selected plan, including solver additions, using local revision 0 Cabal files and resolving new requirements against the whole planned update set and GHC toolchain
 
 ## 0.16.2

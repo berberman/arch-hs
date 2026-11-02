@@ -24,7 +24,7 @@ cmdOptions =
     <$> optFlagAssignmentParser
     <*> extraDBOptionsParser
     <*> hackageDBOptionsParser
-    <*> some (strArgument (metavar "TARGET [VERSION]..."))
+    <*> some (strArgument (metavar "TARGET [VERSION]..." <> help "Hackage or Arch package names, each with an optional version"))
   where
     makeOptions flags extra hackage targets =
       Options flags extra hackage <$> parsePackageTargets targets

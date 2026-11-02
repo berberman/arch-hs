@@ -403,6 +403,16 @@ With `--no-skip-missing`, `arch-hs` will try to package if the dependent of this
 
 ## [Name preset](https://github.com/berberman/arch-hs/blob/master/data/NAME_PRESET.json)
 
+`arch-hs`, `arch-hs-plan`, `arch-hs-diff`, and `arch-hs-rdepcheck` accept either Hackage or Arch package names for targets and `--flag` assignments. You can mix both forms in the same command:
+
+```sh
+arch-hs-plan haskell-aeson QuickCheck
+arch-hs-diff haskell-diff 0.5 1.0
+arch-hs-rdepcheck haskell-aeson 2.2.3.0 text
+```
+
+Names are resolved using the preset first (for example, `haskell-quickcheck` → `QuickCheck` and `shellcheck` → `ShellCheck`), then by removing an otherwise unrecognized `haskell-` prefix. Other names are kept as supplied. Preset entries preserve names such as `haskell-src-exts` and `haskell-gi` whose Hackage names already include the prefix. Versions always use Hackage syntax, without an Arch epoch or pkgrel.
+
 To distribute a haskell package to archlinux, the name of package should be changed according to the naming convention:
 
 * for haskell libraries, their names must have `haskell-` prefix
