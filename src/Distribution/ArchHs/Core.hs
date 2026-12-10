@@ -97,7 +97,9 @@ evalConditionTree cabal cond = do
 -- All version constraints will be discarded,
 -- and only packages depended by executables, libraries, and test suits will be collected.
 getDependencies ::
-  (HasCallStack, Members [KnownGHCVersion, HackageEnv, FlagAssignmentsEnv, WithMyErr, DependencyRecord, State (Set PackageName), Trace] r) =>
+  ( HasCallStack,
+    Members [Embed IO, KnownGHCVersion, HackageEnv, RawHackageEnv, ExtraEnv, FlagAssignmentsEnv, WithMyErr, DependencyRecord, State (Set PackageName), Trace] r
+  ) =>
   -- | Skipped
   [UnqualComponentName] ->
   -- | Parent
@@ -111,7 +113,17 @@ getDependencies skip parent name = do
   trace' $ "Getting all dependencies of (" <> show name <> "), parent: (" <> show parent <> ")"
   trace' $ "Already resolved: " <> show resolved
   traceCallStack
-  cabal <- getLatestCabal name
+  cabal <- try @MyException (getLatestCabal name) >>= \case
+    Right description -> pure description
+    Left err@(CabalNoParse _ latest) | Just _ <- parent -> do
+      inExtra <- getVersionInExtra name
+      case inExtra of
+        Just version | version /= latest -> do
+          description <- getCabalIncludingDeprecated name version
+          trace' $ "Using Cabal metadata for " <> prettyShow name <> " " <> prettyShow version <> " from [extra] after failing to parse " <> prettyShow latest
+          pure description
+        _ -> throw err
+    Left err -> throw err
   let kIgnoreVersionLib = fmap fst
       kIgnoreVersionComp = fmap (second $ fmap fst)
       kIgnoreVersionSetup = kIgnoreVersionLib

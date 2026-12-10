@@ -40,7 +40,7 @@ import Json
 import Network.HTTP.Client (Manager)
 import Network.HTTP.Client.TLS (newTlsManager)
 import System.Directory (createDirectoryIfMissing)
-import System.Exit (ExitCode (ExitFailure, ExitSuccess))
+import System.Exit (ExitCode (ExitFailure, ExitSuccess), exitFailure)
 import System.FilePath (takeFileName)
 
 app ::
@@ -325,8 +325,7 @@ main = printHandledIOException $
 
     when optUusi $ printInfo "You specified --uusi, uusi will become makedepends of each package"
 
-    hackage <- loadHackageDBFromOptions optHackage
-    rawHackage <- loadRawHackageDBFromOptions optHackage
+    (hackage, rawHackage) <- loadHackageDBsFromOptions optHackage
 
     let isExtraEmpty = null optExtraCabalDirs
     optExtraCabal <- mapM findCabalFile optExtraCabalDirs
@@ -347,17 +346,21 @@ main = printHandledIOException $
 
     manager <- newTlsManager
 
-    runApp
-      rawHackage
-      newHackage
-      extra
-      optFlags
-      optStdoutTrace
-      optFileTrace
-      ref
-      manager
-      (subsumeGHCVersion $ app optTarget optOutputDir optAur optSkip optUusi optForce optInstallDeps optJson optNoSkipMissing (loadFilesDBFromOptions optFilesDB) (loadRawHackageRevisionsFromOptions optHackage))
-      & printAppResult
+    result <-
+      runApp
+        rawHackage
+        newHackage
+        extra
+        optFlags
+        optStdoutTrace
+        optFileTrace
+        ref
+        manager
+        (subsumeGHCVersion $ app optTarget optOutputDir optAur optSkip optUusi optForce optInstallDeps optJson optNoSkipMissing (loadFilesDBFromOptions optFilesDB) (loadRawHackageRevisionsFromOptions optHackage))
+    printAppResult $ pure result
+    case result of
+      Left (CabalNoParse _ _) -> exitFailure
+      _ -> pure ()
 
 -----------------------------------------------------------------------------
 

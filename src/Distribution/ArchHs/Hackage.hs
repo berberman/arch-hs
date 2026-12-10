@@ -28,7 +28,8 @@ module Distribution.ArchHs.Hackage
   )
 where
 
-import Control.Monad (filterM, liftM)
+import qualified Control.Exception as Exception
+import Control.Monad (filterM)
 import Conduit
 import qualified Data.ByteString as BS
 import qualified Data.Conduit.Tar as Tar
@@ -43,6 +44,7 @@ import Distribution.ArchHs.Types
 import Distribution.ArchHs.Utils (getPkgName, getPkgVersion)
 import Distribution.Hackage.DB (HackageDB, VersionData (VersionData, cabalFile), readTarball, tarballHashes)
 import qualified Distribution.Hackage.DB.Builder as Build
+import Distribution.Hackage.DB.Errors (HackageDBPackageVersion (..), InvalidCabalFile (..))
 import Distribution.Hackage.DB.Path (cabalStateDir)
 import qualified Distribution.Hackage.DB.Parsed as Parsed
 import qualified Distribution.Hackage.DB.Unparsed as Unparsed
@@ -194,22 +196,38 @@ parseCabalFile path = do
     Just x -> return x
     _ -> fail $ "Failed to parse .cabal from " <> path
 
-withLatestVersion :: Members [HackageEnv, WithMyErr] r => (VersionData -> a) -> PackageName -> Sem r a
-withLatestVersion f name = do
+lookupLatestVersion :: Members [HackageEnv, WithMyErr] r => PackageName -> Sem r (Version, VersionData)
+lookupLatestVersion name = do
   db <- ask @HackageDB
   case Map.lookup name db of
     (Just m) -> case Map.lookupMax m of
-      Just (_, vdata) -> return $ f vdata
+      Just entry -> return entry
       Nothing -> throw $ VersionNotFound name nullVersion
     Nothing -> throw $ PkgNotFound name
 
+-- hackage-db parses each VersionData when it is forced. Catch Cabal parse
+-- errors at lookup so they can be handled without hiding other index errors.
+checkVersionData :: Members [Embed IO, WithMyErr] r => PackageName -> Version -> VersionData -> Sem r VersionData
+checkVersionData name version details = do
+  result <- embed $ Exception.tryJust cabalParseError (Exception.evaluate details)
+  either throw pure result
+  where
+    cabalParseError (HackageDBPackageVersion _ err)
+      | Just (InvalidCabalFile _) <- Exception.fromException err = Just $ CabalNoParse name version
+      | otherwise = Nothing
+
+withLatestVersion :: Members [Embed IO, HackageEnv, WithMyErr] r => (VersionData -> a) -> PackageName -> Sem r a
+withLatestVersion f name = do
+  (version, details) <- lookupLatestVersion name
+  f <$> checkVersionData name version details
+
 -- | Get the latest 'GenericPackageDescription'.
-getLatestCabal :: Members [HackageEnv, WithMyErr] r => PackageName -> Sem r GenericPackageDescription
+getLatestCabal :: Members [Embed IO, HackageEnv, WithMyErr] r => PackageName -> Sem r GenericPackageDescription
 getLatestCabal = withLatestVersion cabalFile
 
 -- | Get the latest 'Version'.
 getLatestVersion :: Members [HackageEnv, WithMyErr] r => PackageName -> Sem r Version
-getLatestVersion = (liftM $ getPkgVersion . packageDescription) . getLatestCabal
+getLatestVersion name = fst <$> lookupLatestVersion name
 
 -- | Get all Hackage versions newer than the given version.
 --
@@ -223,16 +241,16 @@ getNewerVersions name version = do
     Nothing -> throw $ PkgNotFound name
 
 -- | Get the latest SHA256 sum of the tarball .
-getLatestSHA256 :: Members [HackageEnv, WithMyErr] r => PackageName -> Sem r (Maybe String)
+getLatestSHA256 :: Members [Embed IO, HackageEnv, WithMyErr] r => PackageName -> Sem r (Maybe String)
 getLatestSHA256 = withLatestVersion (\vdata -> tarballHashes vdata Map.!? "sha256")
 
 -- | Get 'GenericPackageDescription' with a specific version.
-getCabal :: Members [HackageEnv, WithMyErr] r => PackageName -> Version -> Sem r GenericPackageDescription
+getCabal :: Members [Embed IO, HackageEnv, WithMyErr] r => PackageName -> Version -> Sem r GenericPackageDescription
 getCabal name version = do
   db <- ask @HackageDB
   case Map.lookup name db of
     (Just m) -> case Map.lookup version m of
-      Just vdata -> return $ vdata & cabalFile
+      Just vdata -> cabalFile <$> checkVersionData name version vdata
       Nothing -> throw $ VersionNotFound name version
     Nothing -> throw $ PkgNotFound name
 
@@ -254,7 +272,7 @@ getCabalIncludingDeprecated name version = do
     Nothing -> throw $ PkgNotFound name
 
 -- | Get flags of a package.
-getPackageFlag :: Members [HackageEnv, WithMyErr] r => PackageName -> Sem r [PkgFlag]
+getPackageFlag :: Members [Embed IO, HackageEnv, WithMyErr] r => PackageName -> Sem r [PkgFlag]
 getPackageFlag name = do
   cabal <- getLatestCabal name
   return $ cabal & genPackageFlags

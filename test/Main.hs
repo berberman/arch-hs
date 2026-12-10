@@ -4,6 +4,7 @@
 
 module Main (main) where
 
+import qualified Algebra.Graph.Labelled.AdjacencyMap as Graph
 import qualified Check as Sync
 import qualified Check.Options as SyncOptions
 import qualified Conduit as C
@@ -15,15 +16,17 @@ import qualified Data.Conduit.Tar as Tar
 import Data.List (intercalate, isInfixOf, isPrefixOf, sortOn)
 import qualified Data.Map.Strict as Map
 import Data.Maybe (listToMaybe, mapMaybe)
+import qualified Data.Set as Set
 import qualified Data.Text as Text
 import Data.Text.Encoding (decodeUtf8)
 import Diff (CabalSource (..), diffCabal, inRange)
+import Distribution.ArchHs.Core (getDependencies)
 import Distribution.ArchHs.Exception
 import Distribution.ArchHs.ExtraDB (defaultExtraDBPath, loadExtraDB)
 #ifdef ALPM
 import Distribution.ArchHs.ExtraDB (loadExtraDBFFI)
 #endif
-import Distribution.ArchHs.Hackage (getCabalIncludingDeprecated, getNewerVersions, loadHackageDBsWithRevisions, loadRawHackageDB, loadRawHackageRevisions)
+import Distribution.ArchHs.Hackage (getCabalIncludingDeprecated, getNewerVersions, loadHackageDBs, loadHackageDBsWithRevisions, loadRawHackageDB, loadRawHackageRevisions)
 import Distribution.ArchHs.Name (ghcProvidedPackages, isGHCLibs, isHaskellPackage, toArchLinuxName, toHackageName)
 import Distribution.ArchHs.Options (ParserResult (..), argument, defaultPrefs, execParserPure, info, optFlagAssignmentParser, optPackageNameReader)
 import Distribution.ArchHs.PP (AnsiStyle, Doc)
@@ -832,6 +835,36 @@ main = hspec $ do
         (_, raw, revision0) <- loadHackageDBsWithRevisions path
         RawHackage.cabalFile (RawHackage.versions (raw Map.! name) Map.! version) `shouldBe` latest
         RawHackage.cabalFile (RawHackage.versions (revision0 Map.! name) Map.! version) `shouldBe` B8.empty
+
+  describe "PKGBUILD dependency resolution" $ do
+    it "uses the extra version when a dependency's latest Cabal file cannot be parsed" $ do
+      let (_, _, extra, dependency) = unsupportedHackageDBs
+          target = mkPackageName "sample"
+          cabal format name version body = B8.pack $ unlines $
+            ["cabal-version: " <> format, "name: " <> name, "version: " <> version, "build-type: Simple"] <> body
+          entries =
+            [ ("sample/1.0/sample.cabal", cabal "1.24" "sample" "1.0" ["library", "  build-depends: Diff"]),
+              ("Diff/preferred-versions", B8.pack "Diff >=2"),
+              ("Diff/1.0/Diff.cabal", cabal "1.24" "Diff" "1.0" ["library", "  build-depends: fallback-child"]),
+              ("Diff/2.0/Diff.cabal", cabal "999.0" "Diff" "2.0" []),
+              ("fallback-child/1.0/fallback-child.cabal", cabal "1.24" "fallback-child" "1.0" [])
+            ]
+      withIndexEntries entries $ \path -> do
+        (hackage, raw) <- loadHackageDBs path
+        let resolve repo name =
+              runM . runError @MyException . ignoreTrace
+                . evalState (Set.empty :: Set.Set PackageName)
+                . evalState (Map.empty :: Map.Map PackageName [VersionRange])
+                . runReader (parseVersion "9.6.7") . runReader (Map.empty :: FlagAssignments)
+                . runReader hackage . runReader raw . runReader (repo :: ExtraDB)
+                $ getDependencies [] Nothing name
+        resolve extra target >>= \case
+          Right (graph, _, _) -> Graph.hasEdge dependency (mkPackageName "fallback-child") graph `shouldBe` True
+          Left err -> expectationFailure $ show err
+        forM_ [(extra, dependency), (Map.empty, target)] $ \(repo, name) ->
+          resolve repo name >>= \case
+            Left (CabalNoParse pkg version) -> (pkg, version) `shouldBe` (dependency, parseVersion "2.0")
+            other -> expectationFailure $ "expected CabalNoParse, got: " <> show other
 
   describe "reverse dependency revision comparisons" $ do
     it "loads the first and last index entries for exact versions, including deprecated releases" $ do
