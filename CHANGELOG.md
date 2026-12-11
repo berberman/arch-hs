@@ -3,7 +3,7 @@
 `arch-hs` uses [PVP Versioning][1].
 The changelog is available [on GitHub][2].
 
-## Unreleased
+## 0.16.3
 
 - Use Cabal metadata for the version in `[extra]` when `arch-hs` encounters a dependency whose latest Hackage release requires a newer Cabal parser
 
