@@ -26,6 +26,7 @@ import Distribution.ArchHs.Core
 import Distribution.ArchHs.Exception
 import Distribution.ArchHs.ExtraDB
 import Distribution.ArchHs.FilesDB
+import Distribution.ArchHs.GitSource (mergeGitSourceDB, mergeGitSourceRawDB, missingPackageNames)
 import Distribution.ArchHs.Hackage
 import Distribution.ArchHs.Internal.Prelude
 import Distribution.ArchHs.Local
@@ -325,7 +326,21 @@ main = printHandledIOException $
 
     when optUusi $ printInfo "You specified --uusi, uusi will become makedepends of each package"
 
-    (hackage, rawHackage) <- loadHackageDBsFromOptions optHackage
+    extra <- loadExtraDBFromOptions optExtraDB
+    (hackage0, rawHackage0) <- loadHackageDBsFromOptions optHackage
+    let targetVersion =
+          simpleParsec . _version =<< Map.lookup (toArchLinuxName optTarget) extra
+        requested =
+          (optTarget, targetVersion) :
+          [ (toHackageName name, Just version)
+            | (name, desc) <- Map.toList extra,
+              isHaskellPackage name,
+              not (isGHCLibs (toHackageName name)),
+              Just version <- [simpleParsec (_version desc)]
+          ]
+        sourceNames = missingPackageNames (\name -> Map.lookup name hackage0) requested
+    source <- loadGitSourceDBFromOptions optHackage sourceNames
+    let (hackage, rawHackage) = mergeGitSourceDB source hackage0 rawHackage0
 
     let isExtraEmpty = null optExtraCabalDirs
     optExtraCabal <- mapM findCabalFile optExtraCabalDirs
@@ -337,8 +352,6 @@ main = printHandledIOException $
     parsedExtra <- mapM parseCabalFile optExtraCabal
 
     let newHackage = foldr insertDB hackage parsedExtra
-
-    extra <- loadExtraDBFromOptions optExtraDB
 
     printInfo "Start running..."
 
@@ -356,7 +369,23 @@ main = printHandledIOException $
         optFileTrace
         ref
         manager
-        (subsumeGHCVersion $ app optTarget optOutputDir optAur optSkip optUusi optForce optInstallDeps optJson optNoSkipMissing (loadFilesDBFromOptions optFilesDB) (loadRawHackageRevisionsFromOptions optHackage))
+        (subsumeGHCVersion $
+          app
+            optTarget
+            optOutputDir
+            optAur
+            optSkip
+            optUusi
+            optForce
+            optInstallDeps
+            optJson
+            optNoSkipMissing
+            (loadFilesDBFromOptions optFilesDB)
+            ( \packages -> do
+                (latest, original) <- loadRawHackageRevisionsFromOptions optHackage packages
+                pure (mergeGitSourceRawDB source latest, mergeGitSourceRawDB source original)
+            )
+        )
     printAppResult $ pure result
     case result of
       Left (CabalNoParse _ _) -> exitFailure

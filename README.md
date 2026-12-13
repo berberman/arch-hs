@@ -333,6 +333,23 @@ $ arch-hs -e ~/TARGET TARGET
 Using `-e` can include extra `.cabal` files as supplementary.
 Useful when the `TARGET` hasn't been released to hackage.
 
+### Git Source Fallback
+
+```
+$ arch-hs --srcdest /var/cache/pacman/src TARGET
+```
+
+Repositories in `--srcdest` (default `/var/cache/pacman/src`) are discovered
+automatically when their directory names exactly match either the requested
+Hackage package or its Arch package base. Their tags are scanned as a fallback
+when a package or exact version is absent from Hackage. The package name and
+version are read from each discovered `.cabal` file. No checkout or extraction
+is performed. Repositories are skipped when the requested package and version
+are already present in Hackage.
+
+For example, `elm-compiler` resolves to the Hackage package `elm`, so either
+`elm` or `elm-compiler` can name its source directory.
+
 ### Trace
 
 ```
@@ -411,7 +428,7 @@ arch-hs-diff haskell-diff 0.5 1.0
 arch-hs-rdepcheck haskell-aeson 2.2.3.0 text
 ```
 
-Names are resolved using the preset first (for example, `haskell-quickcheck` → `QuickCheck` and `shellcheck` → `ShellCheck`), then by removing an otherwise unrecognized `haskell-` prefix. Other names are kept as supplied. Preset entries preserve names such as `haskell-src-exts` and `haskell-gi` whose Hackage names already include the prefix. Versions always use Hackage syntax, without an Arch epoch or pkgrel.
+Names are resolved using the preset first (for example, `haskell-quickcheck` → `QuickCheck`, `shellcheck` → `ShellCheck`, and `elm-compiler` → `elm`), then by removing an otherwise unrecognized `haskell-` prefix. Other names are kept as supplied. Preset entries preserve names such as `haskell-src-exts` and `haskell-gi` whose Hackage names already include the prefix. Versions always use Hackage syntax, without an Arch epoch or pkgrel.
 
 To distribute a haskell package to archlinux, the name of package should be changed according to the naming convention:
 

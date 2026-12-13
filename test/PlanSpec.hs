@@ -145,10 +145,10 @@ spec = describe "coordinated update planner" $ do
       output `shouldNotContain` "Commit message:"
       last (lines output) `shouldBe` "dorebuild 'rebuild with Alpha 2.0, zeta 2.0' `genrebuild -H haskell-alpha haskell-zeta`"
 
-    it "respects package name presets without adding a haskell prefix" $ do
-      result <- runPlan False [("stack", Just "2.0"), ("elm-compiler", Just "2.0")]
-        [("stack", [], [("2.0", [])]), ("elm-compiler", [], [("2.0", [])])]
-      last (lines $ show $ Plan.prettyPlanResult result) `shouldBe` "dorebuild 'rebuild with elm-compiler 2.0, stack 2.0' `genrebuild -H elm-compiler stack`"
+    it "maps Hackage package names to their Arch package bases" $ do
+      result <- runPlan False [("stack", Just "2.0"), ("elm", Just "2.0")]
+        [("stack", [], [("2.0", [])]), ("elm", [], [("2.0", [])])]
+      last (lines $ show $ Plan.prettyPlanResult result) `shouldBe` "dorebuild 'rebuild with elm 2.0, stack 2.0' `genrebuild -H elm-compiler stack`"
 
     it "includes requested packages whose versions are unchanged" $ do
       result <- runPlan False [("alpha", Just "2.0"), ("bravo", Just "1.0")]

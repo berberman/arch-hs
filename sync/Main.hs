@@ -11,9 +11,10 @@ import Control.Monad (unless)
 import qualified Data.Map.Strict as Map
 import Distribution.ArchHs.Core (subsumeGHCVersion)
 import Distribution.ArchHs.Exception
+import Distribution.ArchHs.GitSource (mergeGitSourceDB, missingPackageNames)
 import Distribution.ArchHs.Hackage
 import Distribution.ArchHs.Internal.Prelude
-import Distribution.ArchHs.Name (isHaskellPackage)
+import Distribution.ArchHs.Name (isGHCLibs, isHaskellPackage, toHackageName)
 import Distribution.ArchHs.Options
 import Distribution.ArchHs.PP
 import Distribution.ArchHs.Types
@@ -70,7 +71,17 @@ runMode :: Mode -> IO ()
 runMode = \case
   Submit CommonOptions {..} SubmitOptions {..} -> do
     extra <- loadExtraDBFromOptions optExtraDB
-    hackage <- loadHackageDBFromOptions optHackage
+    hackage0 <- loadHackageDBFromOptions optHackage
+    let requested =
+          [ (toHackageName name, Just version)
+            | (name, desc) <- Map.toList extra,
+              isHaskellPackage name,
+              not (isGHCLibs (toHackageName name)),
+              Just version <- [simpleParsec (_version desc)]
+          ]
+        sourceNames = missingPackageNames (\name -> Map.lookup name hackage0) requested
+    source <- loadGitSourceDBFromOptions optHackage sourceNames
+    let (hackage, _) = mergeGitSourceDB source hackage0 Map.empty
 
     token <- lookupEnv "HACKAGE_API_TOKEN"
 
@@ -93,12 +104,22 @@ runMode = \case
     runSubmit extra hackage manager token optOutput optUpload & printAppResult
   Check CommonOptions {..} options@CheckOptions {..} -> do
     extra <- loadExtraDBFromOptions optExtraDB
-    (hackage, rawHackage) <-
+    (hackage0, rawHackage0) <-
       if optDepCheck
         then loadHackageDBsFromOptions optHackage
         else do
           hackage <- loadHackageDBFromOptions optHackage
           pure (hackage, Map.empty)
+    let requested =
+          [ (toHackageName name, Just version)
+            | (name, desc) <- Map.toList extra,
+              isHaskellPackage name,
+              not (isGHCLibs (toHackageName name)),
+              Just version <- [simpleParsec (_version desc)]
+          ]
+        sourceNames = missingPackageNames (\name -> Map.lookup name hackage0) requested
+    source <- loadGitSourceDBFromOptions optHackage sourceNames
+    let (hackage, rawHackage) = mergeGitSourceDB source hackage0 rawHackage0
     runCheck extra hackage rawHackage options & printAppResult
   List ExtraDBOptions {..} ListOptions {..} -> do
     extra <- loadExtraDBFromOptions

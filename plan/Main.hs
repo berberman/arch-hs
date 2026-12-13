@@ -9,9 +9,12 @@ import Control.Monad (unless)
 import qualified Data.Map.Strict as Map
 import Distribution.ArchHs.Core (subsumeGHCVersion)
 import Distribution.ArchHs.Exception
+import Distribution.ArchHs.GitSource (mergeGitSourceDB, missingPackageNames)
 import Distribution.ArchHs.Internal.Prelude
+import Distribution.ArchHs.Name (isGHCLibs, isHaskellPackage, toHackageName)
 import Distribution.ArchHs.Options
 import Distribution.ArchHs.PP
+import Distribution.ArchHs.Types
 import GHC.IO.Encoding (setLocaleEncoding)
 import GHC.IO.Encoding.UTF8 (utf8)
 import Plan
@@ -36,7 +39,19 @@ main = Exception.handle @Exception.IOException (\err -> printError (viaShow err)
   debug "Loading repository package metadata..."
   extra <- loadExtraDBFromOptions optExtraDB
   debug "Loading the Hackage index and Cabal revisions..."
-  (hackage, raw, original) <- loadHackageDBsWithRevisionsFromOptions optHackage
+  (hackage0, raw0, original0) <- loadHackageDBsWithRevisionsFromOptions optHackage
+  let requested =
+        optTargets
+          <> [ (toHackageName name, Just version)
+               | (name, desc) <- Map.toList extra,
+                 isHaskellPackage name,
+                 not (isGHCLibs (toHackageName name)),
+                 Just version <- [simpleParsec (_version desc)]
+             ]
+      sourceNames = missingPackageNames (\name -> Map.lookup name hackage0) requested
+  source <- loadGitSourceDBFromOptions optHackage sourceNames
+  let (hackage, raw) = mergeGitSourceDB source hackage0 raw0
+      (_, original) = mergeGitSourceDB source Map.empty original0
   unless (Map.null optFlags) $ printInfo $ "Assigned flags:" <> line <> prettyFlagAssignments optFlags
   printInfo $ if optSolve then "Searching incremental update sets..." else "Checking update set..."
   result <-

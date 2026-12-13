@@ -9,12 +9,15 @@ import qualified Data.ByteString as BS
 import Data.Map.Strict (Map, fromList, keys, toList)
 import Data.Tuple (swap)
 import Language.Haskell.TH
+import Language.Haskell.TH.Syntax (addDependentFile)
 import System.Directory (getCurrentDirectory)
 import System.FilePath ((</>))
 
 loadNamePreset :: DecsQ
 loadNamePreset = do
-  txt <- runIO $ getCurrentDirectory >>= \dot -> BS.readFile $ dot </> "data" </> "NAME_PRESET.json"
+  path <- runIO $ (</> "data" </> "NAME_PRESET.json") <$> getCurrentDirectory
+  addDependentFile path
+  txt <- runIO $ BS.readFile path
   let preset = case decodeStrict @(Map String String) txt of
         Just x -> x
         _ -> error "Failed to parse json"

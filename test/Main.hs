@@ -15,7 +15,7 @@ import qualified Data.ByteString.Char8 as B8
 import qualified Data.Conduit.Tar as Tar
 import Data.List (intercalate, isInfixOf, isPrefixOf, sortOn)
 import qualified Data.Map.Strict as Map
-import Data.Maybe (listToMaybe, mapMaybe)
+import Data.Maybe (fromJust, listToMaybe, mapMaybe)
 import qualified Data.Set as Set
 import qualified Data.Text as Text
 import Data.Text.Encoding (decodeUtf8)
@@ -23,6 +23,7 @@ import Diff (CabalSource (..), diffCabal, inRange)
 import Distribution.ArchHs.Core (getDependencies)
 import Distribution.ArchHs.Exception
 import Distribution.ArchHs.ExtraDB (defaultExtraDBPath, loadExtraDB)
+import Distribution.ArchHs.GitSource (loadGitSourceDBFromNames, mergeGitSourceDB, missingPackageNames)
 #ifdef ALPM
 import Distribution.ArchHs.ExtraDB (loadExtraDBFFI)
 #endif
@@ -38,6 +39,7 @@ import qualified Distribution.Hackage.DB.Parsed as Hackage
 import qualified Distribution.Hackage.DB.Unparsed as RawHackage
 import Distribution.Package (packageName, packageVersion)
 import Distribution.PackageDescription (GenericPackageDescription, packageDescription)
+import Distribution.PackageDescription.Parsec (parseGenericPackageDescriptionMaybe)
 import Distribution.Parsec (simpleParsec)
 import Distribution.Types.Flag (lookupFlagAssignment, mkFlagName)
 import Distribution.Types.PackageName (PackageName, mkPackageName, unPackageName)
@@ -54,9 +56,11 @@ import qualified RDepCheck
 import qualified RDepCheck.Args as RDepArgs
 import qualified Submit
 import Submit.CSV
-import System.Directory (doesFileExist, getTemporaryDirectory, removeFile)
+import System.Directory (createDirectory, createDirectoryIfMissing, doesFileExist, getTemporaryDirectory, removeDirectoryRecursive, removeFile)
 import System.Exit (ExitCode (..))
+import System.FilePath (takeDirectory, (</>))
 import System.IO (hClose, hFlush, openBinaryTempFile, stdout)
+import System.Process (callProcess)
 import Test.Hspec
 import Utils (linkedHaskellPackageDescs)
 import qualified Web.ArchLinux.Types as Arch
@@ -105,6 +109,7 @@ main = hspec $ do
         ("QuickCheck", "QuickCheck"),
         ("haskell-quickcheck", "QuickCheck"),
         ("haskell-cabal-syntax", "Cabal-syntax"),
+        ("elm-compiler", "elm"),
         ("shellcheck", "ShellCheck"),
         ("ShellCheck", "ShellCheck"),
         ("agda", "Agda"),
@@ -836,6 +841,104 @@ main = hspec $ do
         RawHackage.cabalFile (RawHackage.versions (raw Map.! name) Map.! version) `shouldBe` latest
         RawHackage.cabalFile (RawHackage.versions (revision0 Map.! name) Map.! version) `shouldBe` B8.empty
 
+  describe "Git source fallback" $ do
+    it "only selects package versions absent from Hackage" $ do
+      let present = mkPackageName "present"
+          absent = mkPackageName "absent"
+          version = parseVersion "1.2.3"
+          otherVersion = parseVersion "2.0"
+          hackage = Map.singleton present (Map.singleton version ())
+      missingPackageNames (\name -> Map.lookup name hackage)
+        [ (present, Nothing),
+          (present, Just version),
+          (present, Just otherVersion),
+          (absent, Nothing)
+        ]
+        `shouldBe` [present, absent]
+
+    it "indexes a source repository by its Cabal package name" $ do
+      let name = mkPackageName "elm"
+          version = parseVersion "0.19.1"
+      withGitSourceRepo
+        "elm"
+        [("elm.cabal", sourceCabal "elm" "0.19.1")]
+        "0.19.1"
+        $ \repo -> do
+          source <- loadGitSourceDBFromNames (takeDirectory repo) [name]
+          let (hackage, raw) = mergeGitSourceDB source Map.empty Map.empty
+          Map.member name hackage `shouldBe` True
+          case runGetCabalIncludingDeprecated raw name version of
+            Right cabalFile ->
+              unPackageName (packageName $ packageDescription cabalFile) `shouldBe` "elm"
+            Left err -> expectationFailure $ show err
+
+    it "accepts the Arch package base for a preset-resolved source name" $ do
+      let name = mkPackageName "elm"
+      withGitSourceRepo
+        "elm-compiler"
+        [("elm.cabal", sourceCabal "elm" "0.19.1")]
+        "0.19.1"
+        $ \repo -> do
+          source <- loadGitSourceDBFromNames (takeDirectory repo) [name]
+          let (hackage, _) = mergeGitSourceDB source Map.empty Map.empty
+          Map.member name hackage `shouldBe` True
+
+    it "selects the ghc source only by its exact name" $ do
+      let exact = mkPackageName "ghc"
+          prefixed = mkPackageName "ghc-lib-parser"
+      withGitSourceRepo
+        "ghc"
+        [("ghc.cabal", sourceCabal "ghc" "9.6.7")]
+        "9.6.7"
+        $ \repo -> do
+          prefixedSource <- loadGitSourceDBFromNames (takeDirectory repo) [prefixed]
+          let (prefixedHackage, _) = mergeGitSourceDB prefixedSource Map.empty Map.empty
+          Map.null prefixedHackage `shouldBe` True
+
+          source <- loadGitSourceDBFromNames (takeDirectory repo) [exact]
+          let (hackage, _) = mergeGitSourceDB source Map.empty Map.empty
+          Map.member exact hackage `shouldBe` True
+
+    it "indexes all Cabal packages in an exactly matched repository" $ do
+      let root = mkPackageName "tamarin-prover"
+          theory = mkPackageName "tamarin-prover-theory"
+          version = parseVersion "1.12.0"
+      withGitSourceRepo
+        "tamarin-prover"
+        [ ("tamarin-prover.cabal", sourceCabal "tamarin-prover" "1.12.0"),
+          ("lib/theory/tamarin-prover-theory.cabal", sourceCabal "tamarin-prover-theory" "1.12.0")
+        ]
+        "1.12.0"
+        $ \repo -> do
+          source <- loadGitSourceDBFromNames (takeDirectory repo) [root]
+          let (hackage, raw) = mergeGitSourceDB source Map.empty Map.empty
+          Map.member root hackage `shouldBe` True
+          Map.member theory hackage `shouldBe` True
+          Map.member (mkPackageName "tamarin-prover-utils") hackage `shouldBe` False
+          case runGetCabalIncludingDeprecated raw theory version of
+            Right _ -> pure ()
+            Left err -> expectationFailure $ show err
+
+    it "keeps an existing Hackage entry when merging a Git fallback" $ do
+      let name = mkPackageName "elm"
+          version = parseVersion "0.19.1"
+          existing = B8.pack $ sourceCabal "elm" "0.19.1"
+          raw =
+            Map.singleton name
+              (RawHackage.PackageData (B8.pack "elm <1") (Map.singleton version (RawHackage.VersionData existing B8.empty)))
+      withGitSourceRepo
+        "elm"
+        [("elm.cabal", sourceCabal "elm" "0.19.1")]
+        "0.19.1"
+        $ \repo -> do
+          source <- loadGitSourceDBFromNames (takeDirectory repo) [name]
+          let existingCabal = fromJust $ parseGenericPackageDescriptionMaybe existing
+              hackage = Map.singleton name (Map.singleton version (Hackage.VersionData existingCabal Map.empty))
+          let (mergedHackage, merged) = mergeGitSourceDB source hackage raw
+          RawHackage.cabalFile (RawHackage.versions (merged Map.! name) Map.! version) `shouldBe` existing
+          unPackageName (packageName $ packageDescription $ Hackage.cabalFile $ mergedHackage Map.! name Map.! version)
+            `shouldBe` "elm"
+
   describe "PKGBUILD dependency resolution" $ do
     it "uses the extra version when a dependency's latest Cabal file cannot be parsed" $ do
       let (_, _, extra, dependency) = unsupportedHackageDBs
@@ -1260,6 +1363,42 @@ runRdepTargets extra latest original targets =
     . runReader latest
     . runReader extra
     $ RDepCheck.checkTargets original targets
+
+sourceCabal :: String -> String -> String
+sourceCabal name version =
+  unlines
+    [ "cabal-version: 1.24",
+      "name: " <> name,
+      "version: " <> version,
+      "build-type: Simple",
+      "library"
+    ]
+
+withGitSourceRepo :: String -> [(FilePath, String)] -> String -> (FilePath -> IO a) -> IO a
+withGitSourceRepo sourceName files tag action = do
+  temporary <- getTemporaryDirectory
+  bracket
+    ( do
+        (root, handle) <- openBinaryTempFile temporary "arch-hs-git-source"
+        hClose handle
+        removeFile root
+        createDirectory root
+        let repo = root </> sourceName
+        createDirectory repo
+        callProcess "git" ["init", "-q", repo]
+        callProcess "git" ["-C", repo, "config", "user.email", "arch-hs@example.invalid"]
+        callProcess "git" ["-C", repo, "config", "user.name", "arch-hs"]
+        forM_ files $ \(path, content) -> do
+          let target = repo </> path
+          createDirectoryIfMissing True (takeDirectory target)
+          writeFile target content
+        callProcess "git" ["-C", repo, "add", "."]
+        callProcess "git" ["-C", repo, "commit", "-qm", tag]
+        callProcess "git" ["-C", repo, "tag", tag]
+        pure root
+    )
+    removeDirectoryRecursive
+    $ \root -> action (root </> sourceName)
 
 captureStdout :: IO a -> IO (a, String)
 captureStdout action = do

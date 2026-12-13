@@ -37,6 +37,7 @@ where
 import qualified Data.Map.Strict as Map
 import Distribution.ArchHs.ExtraDB
 import Distribution.ArchHs.FilesDB
+import Distribution.ArchHs.GitSource (GitSourceDB, defaultSrcDest, loadGitSourceDBFromNames)
 import Distribution.ArchHs.Hackage
 import Distribution.ArchHs.Internal.Prelude
 import Distribution.ArchHs.Name (resolvePackageName)
@@ -163,22 +164,36 @@ data HackageDBOptions = HackageDBOptions
     loadRawHackageDBFromOptions :: IO RawHackageDB,
     loadHackageDBsFromOptions :: IO (HackageDB, RawHackageDB),
     loadHackageDBsWithRevisionsFromOptions :: IO (HackageDB, RawHackageDB, RawHackageDB),
-    loadRawHackageRevisionsFromOptions :: [(PackageName, Version)] -> IO (RawHackageDB, RawHackageDB)
+    loadRawHackageRevisionsFromOptions :: [(PackageName, Version)] -> IO (RawHackageDB, RawHackageDB),
+    loadGitSourceDBFromOptions :: [PackageName] -> IO GitSourceDB
   }
 
 -- | CLI options parser that reads a string option @hackage@.
 hackageDBOptionsParser :: Parser HackageDBOptions
 hackageDBOptionsParser =
   mkHackageDBOptions
-    <$> strOption
-      ( long "hackage"
-          <> metavar "PATH"
-          <> short 'h'
-          <> help "Path to hackage index tarball"
-          <> showDefault
-          <> value ""
-      )
+    <$> hackageOption
+    <*> srcdestOption
   where
+    hackageOption =
+      strOption
+        ( long "hackage"
+            <> metavar "PATH"
+            <> short 'h'
+            <> help "Path to hackage index tarball"
+            <> showDefault
+            <> value ""
+        )
+
+    srcdestOption =
+      strOption
+        ( long "srcdest"
+            <> metavar "PATH"
+            <> help "Path to the makepkg SRCDEST directory"
+            <> showDefault
+            <> value defaultSrcDest
+        )
+
     resolvePath s = if null s then lookupHackagePath else pure s
 
     withHackagePath s load = do
@@ -186,13 +201,14 @@ hackageDBOptionsParser =
       printInfo $ "Loading hackage from" <+> pretty hackagePath
       load hackagePath
 
-    mkHackageDBOptions s =
+    mkHackageDBOptions s root =
       HackageDBOptions
         { loadHackageDBFromOptions = withHackagePath s loadHackageDB,
           loadRawHackageDBFromOptions = withHackagePath s loadRawHackageDB,
           loadHackageDBsFromOptions = withHackagePath s loadHackageDBs,
           loadHackageDBsWithRevisionsFromOptions = withHackagePath s loadHackageDBsWithRevisions,
-          loadRawHackageRevisionsFromOptions = \packages -> withHackagePath s (loadRawHackageRevisions packages)
+          loadRawHackageRevisionsFromOptions = \packages -> withHackagePath s (loadRawHackageRevisions packages),
+          loadGitSourceDBFromOptions = loadGitSourceDBFromNames root
         }
 
 -----------------------------------------------------------------------------

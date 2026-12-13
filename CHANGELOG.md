@@ -3,6 +3,12 @@
 `arch-hs` uses [PVP Versioning][1].
 The changelog is available [on GitHub][2].
 
+## Unreleased
+
+- Add an optional read-only `SRCDEST` Git source fallback that indexes Cabal files from repository tags only when a package or version is absent from Hackage
+
+- Map `elm-compiler` to the upstream `elm` package name and accept either exact name when discovering Git source directories
+
 ## 0.16.3
 
 - Use Cabal metadata for the version in `[extra]` when `arch-hs` encounters a dependency whose latest Hackage release requires a newer Cabal parser
