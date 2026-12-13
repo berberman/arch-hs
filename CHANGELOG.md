@@ -5,6 +5,8 @@ The changelog is available [on GitHub][2].
 
 ## Unreleased
 
+- Preserve build dependency provenance when runtime and test/build bounds initially match, preventing existing `MakeDepends` failures from blocking coordinated plans and sync checks
+
 - Add an optional read-only `SRCDEST` Git source fallback that indexes Cabal files from repository tags only when a package or version is absent from Hackage
 
 - Map `elm-compiler` to the upstream `elm` package name and accept either exact name when discovering Git source directories

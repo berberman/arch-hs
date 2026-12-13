@@ -1,11 +1,15 @@
+{-# LANGUAGE NamedFieldPuns #-}
 {-# LANGUAGE OverloadedStrings #-}
 {-# LANGUAGE TypeApplications #-}
 
 module Distribution.ArchHs.DepCheck
   ( DependencyFailure (..),
+    DirectDependencies (..),
     VersionedList,
     dependencyFailures,
     dependencyFailuresByCategory,
+    dependencyFailuresWithBuildProvenance,
+    directDependencyComponents,
     directDependencies,
     inRange,
   )
@@ -19,6 +23,12 @@ import Distribution.ArchHs.Types
 import Distribution.ArchHs.Utils
 
 type VersionedList = [(PackageName, VersionRange)]
+
+data DirectDependencies = DirectDependencies
+  { directDepends :: VersionedList,
+    directMakeDepends :: VersionedList,
+    componentMakeDepends :: VersionedList
+  }
 
 data DependencyFailure
   = MissingDependency PackageName VersionRange
@@ -36,6 +46,21 @@ dependencyFailuresByCategory ::
   Sem r ([DependencyFailure], [DependencyFailure])
 dependencyFailuresByCategory cabal = do
   (depends, makedepends) <- directDependencies cabal
+  dependencyFailuresForCategories (depends, makedepends)
+
+dependencyFailuresWithBuildProvenance ::
+  Members [KnownGHCVersion, ExtraEnv, FlagAssignmentsEnv, WithMyErr, Trace, DependencyRecord] r =>
+  GenericPackageDescription ->
+  Sem r ([DependencyFailure], [DependencyFailure])
+dependencyFailuresWithBuildProvenance cabal = do
+  DirectDependencies {directDepends, componentMakeDepends} <- directDependencyComponents cabal
+  dependencyFailuresForCategories (directDepends, componentMakeDepends)
+
+dependencyFailuresForCategories ::
+  Members [ExtraEnv, WithMyErr] r =>
+  (VersionedList, VersionedList) ->
+  Sem r ([DependencyFailure], [DependencyFailure])
+dependencyFailuresForCategories (depends, makedepends) = do
   depFailures <- concat <$> traverse dependencyFailure depends
   makeDepFailures <- concat <$> traverse dependencyFailure makedepends
   pure (depFailures, makeDepFailures)
@@ -52,6 +77,14 @@ directDependencies ::
   GenericPackageDescription ->
   Sem r (VersionedList, VersionedList)
 directDependencies cabal = do
+  DirectDependencies {directDepends, directMakeDepends} <- directDependencyComponents cabal
+  pure (directDepends, directMakeDepends)
+
+directDependencyComponents ::
+  Members [KnownGHCVersion, FlagAssignmentsEnv, Trace, DependencyRecord] r =>
+  GenericPackageDescription ->
+  Sem r DirectDependencies
+directDependencyComponents cabal = do
   (libDeps, libToolsDeps, _) <- collectLibDeps id cabal
   (subLibDeps, subLibToolsDeps, _) <- collectSubLibDeps id cabal []
   (exeDeps, exeToolsDeps, _) <- collectExeDeps id cabal []
@@ -70,9 +103,15 @@ directDependencies cabal = do
       notMyselfOrSubLib = (&&) <$> (/= getPkgName' cabal) <*> (`notElem` mySubLibs)
       distinct = filter (notMyselfOrSubLib . fst) . nub
       depends = distinct $ l <> sl <> e
-      makedepends = distinct (lt <> slt <> et <> t <> tt <> setupDeps) \\ depends
+      makeComponents = distinct (lt <> slt <> et <> t <> tt <> setupDeps)
+      makedepends = makeComponents \\ depends
       sort' = sortBy (\x y -> uncurry compare $ getTwo _1 x y)
-  return (sort' depends, sort' makedepends)
+  pure
+    DirectDependencies
+      { directDepends = sort' depends,
+        directMakeDepends = sort' makedepends,
+        componentMakeDepends = sort' makeComponents
+      }
 
 inRange :: Members [ExtraEnv, WithMyErr] r => (PackageName, VersionRange) -> Sem r (Either (PackageName, VersionRange) (PackageName, VersionRange, Version, Bool))
 inRange (name, hRange) =

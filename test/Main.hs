@@ -685,6 +685,40 @@ main = hspec $ do
       output `shouldContain` "dep: missing requires >=2, [extra] missing"
       output `shouldContain` "dep-old: missing requires <1, [extra] missing"
 
+    it "warns when changed build dependency bounds were already failing" $ do
+      let (_, baseRaw, extra, name) = syncDepCheckDBsWithVersions [("1.0", ["missing <1"]), ("2.0", ["missing <1"])] []
+          withTest release range =
+            Map.adjust
+              (\package ->
+                package
+                  { RawHackage.versions = Map.adjust
+                      (\version ->
+                        version
+                          { RawHackage.cabalFile =
+                              RawHackage.cabalFile version
+                                <> B8.pack
+                                  ( unlines
+                                      [ "test-suite checks",
+                                        "  type: exitcode-stdio-1.0",
+                                        "  main-is: Test.hs",
+                                        "  build-depends: missing " <> range
+                                      ]
+                                  )
+                          }
+                      )
+                      (parseVersion release)
+                      (RawHackage.versions package)
+                  }
+              )
+              name
+          raw = withTest "2.0" "==0.9" $ withTest "1.0" "<1" baseRaw
+      output <- runSyncDepCheckDBs True (Hackage.parseDB raw, raw, extra, name)
+      output `shouldContain` "2.0 (existing: dep-old=2)"
+      output `shouldNotContain` "blocked:"
+      output `shouldContain` "dep-old: missing requires <1, [extra] missing"
+      output `shouldContain` "dep-old: missing requires ==0.9, [extra] missing"
+      output `shouldNotContain` "dep: missing requires ==0.9"
+
     it "reads installed metadata even when that version is deprecated" $ do
       let (_, baseRaw, extra, name) = syncDepCheckDBsWithVersions [("1.0", ["missing >=1"]), ("2.0", ["missing >=1"])] []
           raw = Map.adjust (\package -> package {RawHackage.preferredVersions = B8.pack "Diff >1"}) name baseRaw

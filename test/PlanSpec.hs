@@ -543,6 +543,17 @@ spec = describe "coordinated update planner" $ do
     assertWorking result [("alpha", "2.0")]
     length (Plan.planWarnings result) `shouldBe` 0
 
+  it "retains build dependency provenance when baseline ranges duplicate runtime ranges" $ do
+    result <- runPlan True [("alpha", Just "2.0")]
+      [ ("alpha", [],
+          [ ("1.0", lib ["bravo <1"] <> testSuite ["bravo <1"]),
+            ("2.0", lib ["bravo <1"] <> testSuite ["bravo ==0.9"])
+          ]),
+        ("bravo", [], [])
+      ]
+    assertWorking result [("alpha", "2.0")]
+    show (Plan.prettyPlanResult result) `shouldContain` "dep-old: alpha requires bravo"
+
   it "does not hide new setup failures behind an existing library mismatch" $ do
     result <- runPlan False [("alpha", Just "2.0")]
       [ ("alpha", ["bravo"], [("1.0", lib ["bravo <1"]), ("2.0", lib ["bravo >=1"] <> ["custom-setup", "  setup-depends: bravo <1"])]),
@@ -1510,6 +1521,14 @@ type Fixture = [(String, [String], [(String, [String])])]
 
 lib :: [String] -> [String]
 lib deps = ["library", "  build-depends: " <> intercalate ", " deps]
+
+testSuite :: [String] -> [String]
+testSuite deps =
+  [ "test-suite checks",
+    "  type: exitcode-stdio-1.0",
+    "  main-is: Test.hs",
+    "  build-depends: " <> intercalate ", " deps
+  ]
 
 name :: String -> PackageName
 name = mkPackageName

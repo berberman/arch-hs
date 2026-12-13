@@ -1,4 +1,5 @@
 {-# LANGUAGE ConstraintKinds #-}
+{-# LANGUAGE NamedFieldPuns #-}
 {-# LANGUAGE OverloadedStrings #-}
 {-# LANGUAGE RecordWildCards #-}
 {-# LANGUAGE TypeApplications #-}
@@ -15,7 +16,7 @@ import Data.Maybe (catMaybes, fromMaybe, isJust)
 import Data.Ord (Down (..))
 import qualified Data.Set as Set
 import Diff (cabalDiffWith)
-import Distribution.ArchHs.DepCheck (VersionedList, directDependencies)
+import Distribution.ArchHs.DepCheck (DirectDependencies (..), VersionedList, directDependencyComponents)
 import Distribution.ArchHs.Exception
 import Distribution.ArchHs.ExtraDB (versionInExtra)
 import Distribution.ArchHs.Hackage
@@ -102,9 +103,9 @@ currentVersion name = do
   maybe (throw $ VersionNoParse raw) pure $ simpleParsec raw
 
 data DependencyCache = DependencyCache
-  { cachedDependencies :: Map.Map (Version, PackageName, Version) (Either MyException (VersionedList, VersionedList)),
+  { cachedDependencies :: Map.Map (Version, PackageName, Version) (Either MyException DirectDependencies),
     cachedDependencyConditions :: Map.Map (PackageName, Version) [VersionRange],
-    cachedDependencyVariants :: Map.Map (PackageName, Version, [Bool]) (Either MyException (VersionedList, VersionedList)),
+    cachedDependencyVariants :: Map.Map (PackageName, Version, [Bool]) (Either MyException DirectDependencies),
     cachedExistingDependencies :: Map.Map PackageName ExistingDependencies,
     cachedCandidateChecks :: Map.Map (Version, PackageName, Version, Bool, Map.Map PackageName Version) ([PlanProblem], [PlanProblem]),
     cachedToolchain :: Maybe Toolchain,
@@ -112,6 +113,14 @@ data DependencyCache = DependencyCache
   }
 type ExistingDependencies = Map.Map (DepSrc, PackageName) (VersionRange, Maybe Version)
 type ReverseChecks = [(PackageName, [ReverseDep], [SkippedReverseDep])]
+
+dependencyParts :: DirectDependencies -> (VersionedList, VersionedList)
+dependencyParts DirectDependencies {directDepends, directMakeDepends} = (directDepends, directMakeDepends)
+
+previousDependencies :: DependencyCache -> Version -> PackageName -> Version -> Maybe (VersionedList, VersionedList)
+previousDependencies cache compiler name version =
+  Map.lookup (compiler, name, version) (cachedDependencies cache)
+    >>= either (const Nothing) (Just . dependencyParts)
 
 emptyDependencies :: ExtraDB -> DependencyCache
 emptyDependencies extra = DependencyCache Map.empty Map.empty Map.empty Map.empty Map.empty Nothing (ghcProvidedPackages extra)
@@ -442,7 +451,7 @@ inspectConstraint owner option cache = case optionVersion option of
     let updated = optionUpdated option
         repository = not updated
         checkingCompiler = isJust $ cachedToolchain known
-        previous = Map.lookup (compiler, owner, version) (cachedDependencies known) >>= either (const Nothing) Just
+        previous = previousDependencies known compiler owner version
         activeRanges = case parsed of
           Left _ -> []
           Right parts -> tagDependencies parts
@@ -723,7 +732,7 @@ repairBounds releases indices selected problems initial = foldM collect (uncheck
             (parsed, loaded) <- loadDependencies owner version toolchain
             (existing, loaded') <- existingDependencies owner loaded
             compiler <- ask @Version
-            let previous = Map.lookup (compiler, owner, version) (cachedDependencies loaded') >>= either (const Nothing) Just
+            let previous = previousDependencies loaded' compiler owner version
                 required = case parsed of
                   Left _ -> []
                   Right parts -> [range | (src, name, range) <- tagDependencies parts, name == dependency,
@@ -772,7 +781,7 @@ unavoidableFailures releases indices initial = foldM collect (0, initial) $ Map.
       (parsed, loaded) <- loadDependencies owner candidate $ searchDependencies cache
       (existing, known) <- existingDependencies owner loaded
       compiler <- ask @Version
-      let previous = Map.lookup (compiler, owner, candidate) (cachedDependencies known) >>= either (const Nothing) Just
+      let previous = previousDependencies known compiler owner candidate
           grouped = case parsed of
             Left _ -> Map.empty
             Right parts -> Map.fromListWith (<>)
@@ -1086,7 +1095,7 @@ checkSet installed selected reverseChecks cache = do
       (dependencies, known') <- loadDependencies name version known
       (existing, known'') <- existingDependencies name known'
       compiler <- ask @Version
-      let previous = Map.lookup (compiler, name, version) (cachedDependencies known'') >>= either (const Nothing) Just
+      let previous = previousDependencies known'' compiler name version
           proposedCompiler = maybe compiler toolchainVersion $ cachedToolchain known''
           targets = either (const Set.empty) (Set.fromList . fmap (\(_, dependency, _) -> dependency) . tagDependencies) dependencies
           key = (proposedCompiler, name, version, repository, Map.restrictKeys selected targets)
@@ -1119,12 +1128,12 @@ loadDependencies ::
 loadDependencies name version known = do
   installedCompiler <- ask @Version
   let compiler = maybe installedCompiler toolchainVersion $ cachedToolchain known
-  (dependencies, cache) <- loadDependenciesWith compiler name version known
-  baselineCache <- if compiler == installedCompiler then pure cache else snd <$> loadDependenciesWith installedCompiler name version cache
-  pure (dependencies, baselineCache)
+  (dependencies, cache) <- loadDependencyComponentsWith compiler name version known
+  baselineCache <- if compiler == installedCompiler then pure cache else snd <$> loadDependencyComponentsWith installedCompiler name version cache
+  pure (dependencyParts <$> dependencies, baselineCache)
 
-loadDependenciesWith :: PlanEffects r => Version -> PackageName -> Version -> DependencyCache -> Sem r (Either MyException (VersionedList, VersionedList), DependencyCache)
-loadDependenciesWith compiler name version known = case Map.lookup (compiler, name, version) (cachedDependencies known) of
+loadDependencyComponentsWith :: PlanEffects r => Version -> PackageName -> Version -> DependencyCache -> Sem r (Either MyException DirectDependencies, DependencyCache)
+loadDependencyComponentsWith compiler name version known = case Map.lookup (compiler, name, version) (cachedDependencies known) of
   Just cached -> pure (cached, known)
   Nothing -> case Map.lookup (name, version) (cachedDependencyConditions known) >>= \conditions ->
     Map.lookup (name, version, fmap (withinRange compiler) conditions) (cachedDependencyVariants known) of
@@ -1135,7 +1144,7 @@ loadDependenciesWith compiler name version known = case Map.lookup (compiler, na
         let conditions = either (const []) compilerConditions parsed
         dependencies <- case parsed of
           Left err -> pure $ Left err
-          Right cabal -> try @MyException $ local @Version (const compiler) $ localDependencyRecord $ directDependencies cabal
+          Right cabal -> try @MyException $ local @Version (const compiler) $ localDependencyRecord $ directDependencyComponents cabal
         pure (dependencies, known
           { cachedDependencies = Map.insert (compiler, name, version) dependencies (cachedDependencies known),
             cachedDependencyConditions = Map.insert (name, version) conditions (cachedDependencyConditions known),
@@ -1193,16 +1202,17 @@ existingDependencies name cache = case Map.lookup name (cachedExistingDependenci
     current <- try @MyException $ currentVersion name
     compiler <- ask @Version
     (baseline, known) <- case current of
-      Right version -> loadDependenciesWith compiler name version cache
+      Right version -> loadDependencyComponentsWith compiler name version cache
       Left err -> pure (Left err, cache)
     dependencies <- case baseline of
       Left _ -> pure []
-      Right parts -> concat <$> forM (tagDependencies parts) (\(src, dependency, range) -> do
-        installed <- try @MyException $ currentVersion dependency
-        pure $ case installed of
-          Right version -> [((src, dependency), (range, Just version))]
-          Left (PkgNotFound _) -> [((src, dependency), (range, cachedToolchain known >>= Map.lookup dependency . toolchainInstalled))]
-          _ -> [])
+      Right DirectDependencies {directDepends, componentMakeDepends} ->
+        concat <$> forM (tagDependencies (directDepends, componentMakeDepends)) (\(src, dependency, range) -> do
+          installed <- try @MyException $ currentVersion dependency
+          pure $ case installed of
+            Right version -> [((src, dependency), (range, Just version))]
+            Left (PkgNotFound _) -> [((src, dependency), (range, cachedToolchain known >>= Map.lookup dependency . toolchainInstalled))]
+            _ -> [])
     let existing = Map.fromListWith (\(range, installed) (other, _) -> (intersectVersionRanges range other, installed)) dependencies
     pure (existing, known {cachedExistingDependencies = Map.insert name existing (cachedExistingDependencies known)})
 
@@ -1279,7 +1289,7 @@ inspectRevision plan owner version cache = do
                 candidate || isJust (planToolchain plan) || Map.member dependency (planVersions plan)
             ]
       (existing, known') <- if candidate || isJust (planToolchain plan) then existingDependencies owner known else pure (Map.empty, known)
-      let previous = Map.lookup (compiler, owner, version) (cachedDependencies known') >>= either (const Nothing) Just
+      let previous = previousDependencies known' compiler owner version
       checked <- forM (Map.toList ranges) $ \(key@(src, dependency), range) -> do
         actual <- try @MyException $ availableVersion known' (planVersions plan) dependency
         let old = if candidate || isJust (planToolchain plan)

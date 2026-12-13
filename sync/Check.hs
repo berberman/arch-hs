@@ -125,7 +125,7 @@ checkNewerVersions False _ _ hackageVersions =
   pure ((\hackageVersion -> NewerVersion hackageVersion Nothing) <$> hackageVersions, [])
 checkNewerVersions True hackageName archVersion hackageVersions = do
   (reverseDeps, skipped) <- reverseDependencyRangesWithSkips hackageName
-  currentFailures <- try @MyException $ getCabalIncludingDeprecated hackageName archVersion >>= dependencyFailuresByCategory
+  currentFailures <- try @MyException $ getCabalIncludingDeprecated hackageName archVersion >>= dependencyFailuresWithBuildProvenance
   let (currentDepends, currentMakeDepends) = either (const ([], [])) id currentFailures
   newerVersions <-
     forM hackageVersions $ \hackageVersion -> do
