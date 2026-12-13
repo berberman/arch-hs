@@ -5,6 +5,8 @@ The changelog is available [on GitHub][2].
 
 ## Unreleased
 
+- Report Git fallback repository names in sync checks instead of labeling every newer version as coming from Hackage
+
 - Preserve build dependency provenance when runtime and test/build bounds initially match, preventing existing `MakeDepends` failures from blocking coordinated plans and sync checks
 
 - Add an optional read-only `SRCDEST` Git source fallback that indexes Cabal files from repository tags only when a package or version is absent from Hackage

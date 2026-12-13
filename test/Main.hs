@@ -23,7 +23,7 @@ import Diff (CabalSource (..), diffCabal, inRange)
 import Distribution.ArchHs.Core (getDependencies)
 import Distribution.ArchHs.Exception
 import Distribution.ArchHs.ExtraDB (defaultExtraDBPath, loadExtraDB)
-import Distribution.ArchHs.GitSource (loadGitSourceDBFromNames, mergeGitSourceDB, missingPackageNames)
+import Distribution.ArchHs.GitSource (GitSourceVersions, loadGitSourceDBFromNames, mergeGitSourceDB, missingPackageNames)
 #ifdef ALPM
 import Distribution.ArchHs.ExtraDB (loadExtraDBFFI)
 #endif
@@ -973,6 +973,54 @@ main = hspec $ do
           unPackageName (packageName $ packageDescription $ Hackage.cabalFile $ mergedHackage Map.! name Map.! version)
             `shouldBe` "elm"
 
+    it "labels newer versions from Git provenance" $ do
+      let name = mkPackageName "postgrest"
+          archName = toArchLinuxName name
+          currentVersion = parseVersion "10.1.1"
+          newerVersion = parseVersion "10.2.0"
+          versionData version =
+            RawHackage.VersionData
+              (B8.pack $ sourceCabal "postgrest" version)
+              B8.empty
+          raw =
+            Map.singleton name $
+              RawHackage.PackageData B8.empty $
+                Map.fromList
+                  [ (currentVersion, versionData "10.1.1"),
+                    (newerVersion, versionData "10.2.0")
+                  ]
+          hackage = Hackage.parseDB raw
+          gitVersions =
+            Map.singleton name $
+              Map.fromList
+                [ (currentVersion, "postgrest-git"),
+                  (newerVersion, "postgrest-git")
+                ]
+          desc =
+            PkgDesc
+              { _name = archName,
+                _version = "10.1.1",
+                _rawVersion = "10.1.1-1",
+                _buildDate = Nothing,
+                _desc = "REST API for any Postgres database",
+                _url = Nothing,
+                _provides = [],
+                _optDepends = [],
+                _replaces = [],
+                _conflicts = [],
+                _depends = [],
+                _makeDepends = [],
+                _checkDepends = []
+              }
+          extra = Map.singleton archName desc
+          options = SyncOptions.CheckOptions False False True Nothing False
+      (result, output) <- captureStdout $ runSyncCheckWithGitVersions gitVersions extra hackage raw options
+      show result `shouldBe` "Right ()"
+      output `shouldContain` "Git"
+      output `shouldContain` "postgrest-git"
+      output `shouldContain` "has newer version"
+      output `shouldContain` "10.2.0"
+
   describe "PKGBUILD dependency resolution" $ do
     it "uses the extra version when a dependency's latest Cabal file cannot be parsed" $ do
       let (_, _, extra, dependency) = unsupportedHackageDBs
@@ -1327,6 +1375,10 @@ runSyncCheck extra hackage raw includeGHC depCheck =
 
 runSyncCheckWithOptions :: ExtraDB -> Hackage.HackageDB -> RawHackage.HackageDB -> SyncOptions.CheckOptions -> IO (Either MyException ())
 runSyncCheckWithOptions extra hackage raw options =
+  runSyncCheckWithGitVersions Map.empty extra hackage raw options
+
+runSyncCheckWithGitVersions :: GitSourceVersions -> ExtraDB -> Hackage.HackageDB -> RawHackage.HackageDB -> SyncOptions.CheckOptions -> IO (Either MyException ())
+runSyncCheckWithGitVersions gitVersions extra hackage raw options =
   runM
     . runError @MyException
     . evalState (Map.empty :: Map.Map PackageName [VersionRange])
@@ -1336,7 +1388,7 @@ runSyncCheckWithOptions extra hackage raw options =
     . runReader raw
     . runReader hackage
     . runReader extra
-    $ Sync.check options
+    $ Sync.check gitVersions options
 
 syncDescEntry :: String -> ArchLinuxVersion -> Maybe String -> Text.Text
 syncDescEntry package version buildDate =
@@ -1501,7 +1553,7 @@ runSyncDepCheckDBs verbose (hackage, raw, extra, name) = do
       $ do
         versions <- getNewerVersions name currentVersion
         (checked, skipped) <- Sync.checkNewerVersions True name currentVersion versions
-        pure (show $ Sync.prettyNewerVersions verbose (toArchLinuxName name) "1.0-7" name currentVersion checked, length skipped)
+        pure (show $ Sync.prettyNewerVersions Map.empty verbose (toArchLinuxName name) "1.0-7" name currentVersion checked, length skipped)
   case result of
     Right (output, skipped) -> do
       skipped `shouldBe` 0

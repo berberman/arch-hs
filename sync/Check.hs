@@ -11,6 +11,7 @@ import qualified Data.Map.Strict as Map
 import qualified Data.Set as Set
 import Distribution.ArchHs.DepCheck
 import Distribution.ArchHs.Exception
+import Distribution.ArchHs.GitSource
 import Distribution.ArchHs.Hackage
 import Distribution.ArchHs.Internal.Prelude
 import Distribution.ArchHs.Name (ghcProvidedPackages)
@@ -46,9 +47,10 @@ check ::
       Embed IO
     ]
     r =>
+  GitSourceVersions ->
   CheckOptions ->
   Sem r ()
-check CheckOptions {..} = do
+check gitVersions CheckOptions {..} = do
   extra <- ask @ExtraDB
   let providedByGHC = ghcProvidedPackages extra
   linked <- sortPackages optSort optReverse <$> linkedHaskellPackageDescs
@@ -64,7 +66,7 @@ check CheckOptions {..} = do
                     then pure ([], [])
                     else do
                       (newerVersions, skipped) <- checkNewerVersions optDepCheck hackageName archVersion hackageVersions
-                      pure ([prettyNewerVersions optVerbose archName (_rawVersion desc) hackageName archVersion newerVersions], skipped)
+                      pure ([prettyNewerVersions gitVersions optVerbose archName (_rawVersion desc) hackageName archVersion newerVersions], skipped)
             _ -> pure ([], [])
       )
       linked
@@ -183,8 +185,8 @@ rdepFailureDetails version reverseDeps =
       (src, range) <- versionFailures (Just version) ranges
     ]
 
-prettyNewerVersions :: Bool -> ArchLinuxName -> ArchLinuxVersion -> PackageName -> Version -> [NewerVersion] -> Doc AnsiStyle
-prettyNewerVersions verbose archName rawArchVersion hackageName archVersion hackageVersions =
+prettyNewerVersions :: GitSourceVersions -> Bool -> ArchLinuxName -> ArchLinuxVersion -> PackageName -> Version -> [NewerVersion] -> Doc AnsiStyle
+prettyNewerVersions gitVersions verbose archName rawArchVersion hackageName archVersion hackageVersions =
   base <> verboseDetails
   where
     base =
@@ -194,12 +196,59 @@ prettyNewerVersions verbose archName rawArchVersion hackageName archVersion hack
         <+> "has version"
         <+> prettyArchVersion rawArchVersion archVersion
         <> comma
-          <+> "but linked"
-          <+> annMagneta (pretty (unPackageName hackageName))
-          <+> "in"
-          <+> annCyan "Hackage"
-          <+> (if length hackageVersions == 1 then "has newer version" else "has newer versions")
+          <+> "but"
+          <+> newerSourcePhrase
           <+> hsep (punctuate comma $ prettyNewerVersion <$> hackageVersions)
+
+    currentVersionSource = sourceForVersion gitVersions hackageName archVersion
+    newerVersionSources =
+      Set.fromList
+        [ sourceForVersion gitVersions hackageName version
+          | version <- versionOf <$> hackageVersions
+        ]
+
+    newerSourcePhrase
+      | currentVersionSource == FromHackage,
+        newerVersionSources == Set.singleton FromHackage =
+          "linked"
+            <+> annMagneta (pretty (unPackageName hackageName))
+            <+> "in"
+            <+> hackageSourceLabel
+            <+> newerVersionVerb
+      | otherwise =
+          case gitRepositories of
+            [] -> hackageSourceLabel <+> newerVersionVerb
+            [repository]
+              | not hasHackageSource -> gitSourceLabel repository <+> newerVersionVerb
+              | otherwise -> hackageSourceLabel <+> "and" <+> gitSourceLabel repository <+> "have" <+> newerVersionCount
+            repositories
+              | not hasHackageSource -> gitSourcesLabel repositories <+> "have" <+> newerVersionCount
+              | otherwise -> hackageSourceLabel <+> "and" <+> gitSourcesLabel repositories <+> "have" <+> newerVersionCount
+
+    hasHackageSource = Set.member FromHackage newerVersionSources
+    gitRepositories =
+      [ repository
+        | FromGitSource repository <- Set.toList newerVersionSources
+      ]
+
+    newerVersionVerb =
+      if length hackageVersions == 1
+        then "has newer version"
+        else "has newer versions"
+
+    newerVersionCount =
+      if length hackageVersions == 1
+        then "a newer version"
+        else "newer versions"
+
+    hackageSourceLabel = annCyan "Hackage"
+    gitSourceLabel repository =
+      annCyan "Git repo" <+> annMagneta (pretty repository)
+    gitSourcesLabel repositories =
+      annCyan "Git repos" <+> hsep (punctuate comma $ annMagneta . pretty <$> repositories)
+
+    versionOf (NewerVersion version _) = version
+    versionOf (UncheckedVersion version _) = version
 
     verboseDetails =
       case concatMap prettyVerboseNewerVersion hackageVersions of

@@ -1,15 +1,20 @@
+{-# LANGUAGE DerivingStrategies #-}
 {-# LANGUAGE OverloadedStrings #-}
 
 module Distribution.ArchHs.GitSource
   ( GitSourceDB (..),
+    GitSourceVersions,
+    PackageVersionSource (..),
     defaultSrcDest,
     emptyGitSourceDB,
+    gitSourceVersions,
     missingPackageNames,
     loadGitSourceDB,
     loadGitSourceDBFromNames,
     mergeGitSourceHackageDB,
     mergeGitSourceDB,
     mergeGitSourceRawDB,
+    sourceForVersion,
   )
 where
 
@@ -30,7 +35,7 @@ import qualified Distribution.Hackage.DB.Unparsed as Unparsed
 import Distribution.PackageDescription.Parsec (parseGenericPackageDescriptionMaybe)
 import System.Exit (ExitCode (ExitSuccess))
 import System.Directory (doesDirectoryExist, listDirectory)
-import System.FilePath (takeExtension)
+import System.FilePath (takeExtension, takeFileName)
 import System.Process (readProcessWithExitCode)
 
 defaultSrcDest :: FilePath
@@ -41,11 +46,38 @@ defaultSrcDest = "/var/cache/pacman/src"
 -- The key is the Cabal package name and version.
 data GitSourceDB = GitSourceDB
   { gitHackageDB :: HackageDB,
-    gitRawDB :: RawHackageDB
+    gitRawDB :: RawHackageDB,
+    gitVersionRepos :: Map.Map PackageName (Map.Map Version FilePath)
   }
 
+-- | Versions that were added by the Git fallback rather than Hackage.
+type GitSourceVersions = Map.Map PackageName (Map.Map Version FilePath)
+
+data PackageVersionSource
+  = FromHackage
+  | FromGitSource FilePath
+  deriving stock (Eq, Ord, Show)
+
 emptyGitSourceDB :: GitSourceDB
-emptyGitSourceDB = GitSourceDB Map.empty Map.empty
+emptyGitSourceDB = GitSourceDB Map.empty Map.empty Map.empty
+
+-- | Retain only versions that were absent from the original Hackage database.
+-- Hackage entries win during merging, so those versions must remain attributed
+-- to Hackage even when a repository contains matching tags.
+gitSourceVersions :: GitSourceDB -> HackageDB -> GitSourceVersions
+gitSourceVersions source hackage =
+  Map.mapMaybeWithKey fallbackVersions (gitVersionRepos source)
+  where
+    fallbackVersions name repos =
+      let hackageVersions = maybe Set.empty Map.keysSet $ Map.lookup name hackage
+          fallback = Map.filterWithKey (\version _ -> Set.notMember version hackageVersions) repos
+       in if Map.null fallback then Nothing else Just fallback
+
+sourceForVersion :: GitSourceVersions -> PackageName -> Version -> PackageVersionSource
+sourceForVersion sources name version =
+  case Map.lookup name sources >>= Map.lookup version of
+    Just repository -> FromGitSource repository
+    Nothing -> FromHackage
 
 -- | Select requested package names whose exact version is absent from a
 -- Hackage database. An omitted version only requires the package name to be
@@ -64,6 +96,14 @@ missingPackageNames lookupVersions = mapMaybe missing
           | Map.notMember version versions -> Just name
           | otherwise -> Nothing
 
+data GitSourceEntry = GitSourceEntry
+  { entryRepository :: FilePath,
+    entryPackage :: PackageName,
+    entryVersion :: Version,
+    entryCabal :: GenericPackageDescription,
+    entryCabalBytes :: BS.ByteString
+  }
+
 -- | Scan each repository's tags and index all Cabal files found there.
 --
 -- This only reads Git objects. It never checks out, fetches, clones, or writes
@@ -73,19 +113,23 @@ loadGitSourceDB sourceDirs = do
   entries <- concat <$> traverse loadSource sourceDirs
   let hackage =
         Map.fromListWith (Map.unionWith (\_ old -> old))
-          [ (name, Map.singleton version (Hackage.VersionData cabalFile Map.empty))
-            | ((name, version), (cabalFile, _)) <- entries
+          [ (entryPackage entry, Map.singleton (entryVersion entry) (Hackage.VersionData (entryCabal entry) Map.empty))
+            | entry <- entries
           ]
       raw =
         Map.fromListWith mergeRawPackage
-          [ ( name,
-              Unparsed.PackageData
-                BS.empty
-                (Map.singleton version (Unparsed.VersionData cabalBytes BS.empty))
+          [ ( entryPackage entry,
+              Unparsed.PackageData BS.empty $
+                Map.singleton (entryVersion entry) (Unparsed.VersionData (entryCabalBytes entry) BS.empty)
             )
-            | ((name, version), (_, cabalBytes)) <- entries
+            | entry <- entries
           ]
-  pure $ GitSourceDB hackage raw
+      versionRepos =
+        Map.fromListWith (Map.unionWith (\_ old -> old))
+          [ (entryPackage entry, Map.singleton (entryVersion entry) (entryRepository entry))
+            | entry <- entries
+          ]
+  pure $ GitSourceDB hackage raw versionRepos
 
 -- | Discover repositories in an SRCDEST directory whose names exactly match
 -- either the requested Hackage package or its Arch package base. A matched
@@ -117,7 +161,7 @@ isGitDirectory sourceDir = do
   worktree <- doesDirectoryExist (sourceDir </> ".git")
   pure (bare || worktree)
 
-loadSource :: FilePath -> IO [((PackageName, Version), (GenericPackageDescription, BS.ByteString))]
+loadSource :: FilePath -> IO [GitSourceEntry]
 loadSource sourceDir = do
   exists <- doesDirectoryExist sourceDir
   if not exists
@@ -129,7 +173,7 @@ loadSource sourceDir = do
       entries <- loadEntries sourceDir
       pure entries
 
-loadEntries :: FilePath -> IO [((PackageName, Version), (GenericPackageDescription, BS.ByteString))]
+loadEntries :: FilePath -> IO [GitSourceEntry]
 loadEntries sourceDir = do
   tags <- gitLines sourceDir ["for-each-ref", "--sort=refname", "--format=%(refname:short)", "refs/tags"]
   if null tags
@@ -144,9 +188,12 @@ loadEntries sourceDir = do
           pure $
             case parseGenericPackageDescriptionMaybe (encodeUtf8 $ T.pack content) of
               Just cabalFile ->
-                [ ( (getPkgName $ packageDescription cabalFile, getPkgVersion $ packageDescription cabalFile),
-                    (cabalFile, encodeUtf8 $ T.pack content)
-                  )
+                [ GitSourceEntry
+                    (takeFileName sourceDir)
+                    (getPkgName $ packageDescription cabalFile)
+                    (getPkgVersion $ packageDescription cabalFile)
+                    cabalFile
+                    (encodeUtf8 $ T.pack content)
                 ]
               Nothing -> []
 
