@@ -5,6 +5,8 @@ The changelog is available [on GitHub][2].
 
 ## Unreleased
 
+- Recognize `oama` and `hedgewars` as Haskell packages and map `hedgewars` to `hedgewars-server`
+
 - Report Git fallback repository names in sync checks instead of labeling every newer version as coming from Hackage
 
 - Preserve build dependency provenance when runtime and test/build bounds initially match, preventing existing `MakeDepends` failures from blocking coordinated plans and sync checks
