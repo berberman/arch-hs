@@ -3,7 +3,7 @@
 `arch-hs` uses [PVP Versioning][1].
 The changelog is available [on GitHub][2].
 
-## Unreleased
+## 0.16.4
 
 - Recognize `oama` and `hedgewars` as Haskell packages and map `hedgewars` to `hedgewars-server`
 
