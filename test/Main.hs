@@ -23,7 +23,7 @@ import Diff (CabalSource (..), diffCabal, inRange)
 import Distribution.ArchHs.Core (getDependencies)
 import Distribution.ArchHs.Exception
 import Distribution.ArchHs.ExtraDB (defaultExtraDBPath, loadExtraDB)
-import Distribution.ArchHs.GitSource (GitSourceVersions, loadGitSourceDBFromNames, mergeGitSourceDB, missingPackageNames)
+import Distribution.ArchHs.GitSource (GitSourceVersions, PackageVersionSource (..), gitSourceVersions, loadGitSourceDBFromNames, mergeGitSourceDB, missingPackageNames)
 #ifdef ALPM
 import Distribution.ArchHs.ExtraDB (loadExtraDBFFI)
 #endif
@@ -875,7 +875,29 @@ main = hspec $ do
         RawHackage.cabalFile (RawHackage.versions (raw Map.! name) Map.! version) `shouldBe` latest
         RawHackage.cabalFile (RawHackage.versions (revision0 Map.! name) Map.! version) `shouldBe` B8.empty
 
-  describe "Git source fallback" $ do
+  describe "Repository source fallback" $ do
+    it "reads tagged Hedgewars server metadata from Mercurial and ignores untagged tip" $
+      withSourceDirectory "hedgewars" $ \repo -> do
+        let hg args = callProcess "hg" ("--cwd" : repo : args)
+            name = mkPackageName "hedgewars-server"
+            path = repo </> "gameServer" </> "hedgewars-server.cabal"
+            version = parseVersion "1.0.3"
+        hg ["init"]
+        createDirectory (takeDirectory path)
+        writeFile path (sourceCabal "hedgewars-server" "0.1")
+        hg ["commit", "-Aq", "-u", "arch-hs", "-m", "release"]
+        hg ["tag", "-u", "arch-hs", "1.0.3-release"]
+        hg ["tag", "-u", "arch-hs", "iOS-2.2"]
+        writeFile path (sourceCabal "hedgewars-server" "1.1.0")
+        hg ["commit", "-u", "arch-hs", "-m", "development"]
+        source <- loadGitSourceDBFromNames (takeDirectory repo) [name]
+        let (hackage, raw) = mergeGitSourceDB source Map.empty Map.empty
+        gitSourceVersions source Map.empty `shouldBe` Map.singleton name (Map.singleton version (FromMercurialSource "hedgewars"))
+        gitSourceVersions source hackage `shouldBe` Map.empty
+        case runGetCabalIncludingDeprecated raw name version of
+          Right cabalFile -> packageVersion (packageDescription cabalFile) `shouldBe` version
+          Left err -> expectationFailure $ show err
+
     it "only selects package versions absent from Hackage" $ do
       let present = mkPackageName "present"
           absent = mkPackageName "absent"
@@ -895,12 +917,12 @@ main = hspec $ do
           version = parseVersion "0.19.1"
       withGitSourceRepo
         "elm"
-        [("elm.cabal", sourceCabal "elm" "0.19.1")]
-        "0.19.1"
+        [("elm.cabal", sourceCabal "elm" "0.19.0")]
+        "v0.19.1"
         $ \repo -> do
           source <- loadGitSourceDBFromNames (takeDirectory repo) [name]
           let (hackage, raw) = mergeGitSourceDB source Map.empty Map.empty
-          Map.member name hackage `shouldBe` True
+          packageVersion (packageDescription $ Hackage.cabalFile $ hackage Map.! name Map.! version) `shouldBe` version
           case runGetCabalIncludingDeprecated raw name version of
             Right cabalFile ->
               unPackageName (packageName $ packageDescription cabalFile) `shouldBe` "elm"
@@ -993,8 +1015,8 @@ main = hspec $ do
           gitVersions =
             Map.singleton name $
               Map.fromList
-                [ (currentVersion, "postgrest-git"),
-                  (newerVersion, "postgrest-git")
+                [ (currentVersion, FromGitSource "postgrest-git"),
+                  (newerVersion, FromGitSource "postgrest-git")
                 ]
           desc =
             PkgDesc
@@ -1461,26 +1483,31 @@ sourceCabal name version =
     ]
 
 withGitSourceRepo :: String -> [(FilePath, String)] -> String -> (FilePath -> IO a) -> IO a
-withGitSourceRepo sourceName files tag action = do
+withGitSourceRepo sourceName files tag action =
+  withSourceDirectory sourceName $ \repo -> do
+    callProcess "git" ["init", "-q", repo]
+    callProcess "git" ["-C", repo, "config", "user.email", "arch-hs@example.invalid"]
+    callProcess "git" ["-C", repo, "config", "user.name", "arch-hs"]
+    forM_ files $ \(path, content) -> do
+      let target = repo </> path
+      createDirectoryIfMissing True (takeDirectory target)
+      writeFile target content
+    callProcess "git" ["-C", repo, "add", "."]
+    callProcess "git" ["-C", repo, "commit", "-qm", tag]
+    callProcess "git" ["-C", repo, "tag", tag]
+    action repo
+
+withSourceDirectory :: String -> (FilePath -> IO a) -> IO a
+withSourceDirectory sourceName action = do
   temporary <- getTemporaryDirectory
   bracket
     ( do
-        (root, handle) <- openBinaryTempFile temporary "arch-hs-git-source"
+        (root, handle) <- openBinaryTempFile temporary "arch-hs-source"
         hClose handle
         removeFile root
         createDirectory root
         let repo = root </> sourceName
         createDirectory repo
-        callProcess "git" ["init", "-q", repo]
-        callProcess "git" ["-C", repo, "config", "user.email", "arch-hs@example.invalid"]
-        callProcess "git" ["-C", repo, "config", "user.name", "arch-hs"]
-        forM_ files $ \(path, content) -> do
-          let target = repo </> path
-          createDirectoryIfMissing True (takeDirectory target)
-          writeFile target content
-        callProcess "git" ["-C", repo, "add", "."]
-        callProcess "git" ["-C", repo, "commit", "-qm", tag]
-        callProcess "git" ["-C", repo, "tag", tag]
         pure root
     )
     removeDirectoryRecursive

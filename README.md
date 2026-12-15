@@ -333,19 +333,22 @@ $ arch-hs -e ~/TARGET TARGET
 Using `-e` can include extra `.cabal` files as supplementary.
 Useful when the `TARGET` hasn't been released to hackage.
 
-### Git Source Fallback
+### Git and Mercurial Source Fallback
 
 ```
 $ arch-hs --srcdest /var/cache/pacman/src TARGET
 ```
 
-Repositories in `--srcdest` (default `/var/cache/pacman/src`) are discovered
+Git and Mercurial repositories in `--srcdest` (default `/var/cache/pacman/src`) are discovered
 automatically when their directory names exactly match either the requested
 Hackage package or its Arch package base. Their tags are scanned as a fallback
-when a package or exact version is absent from Hackage. The package name and
-version are read from each discovered `.cabal` file. No checkout or extraction
-is performed. Repositories are skipped when the requested package and version
-are already present in Hackage.
+when a package or exact version is absent from Hackage. The corresponding
+`git` or `hg` command reads files directly from the repository without a checkout.
+
+Each `.cabal` file supplies its package name. All packages in a tag use the
+tag's numeric version, ignoring an optional `v` prefix and `-release` suffix.
+Other tags are skipped. For example, `hedgewars` supplies `hedgewars-server`
+version `1.0.3` from the Mercurial tag `1.0.3-release`.
 
 For example, `elm-compiler` resolves to the Hackage package `elm`, so either
 `elm` or `elm-compiler` can name its source directory.

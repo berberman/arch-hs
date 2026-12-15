@@ -50,5 +50,7 @@ jobs:
           key: ${{ steps.cache.outputs.cache-primary-key }}
       - name: Build
         run: cabal build all
+      - name: Install Mercurial for repository tests
+        run: sudo apt-get install -y mercurial
       - name: Test
         run: cabal test all --test-show-details=direct

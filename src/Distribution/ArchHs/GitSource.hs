@@ -21,7 +21,7 @@ where
 import Control.Monad (filterM, forM)
 import qualified Data.ByteString as BS
 import qualified Data.Map.Strict as Map
-import Data.Maybe (mapMaybe)
+import Data.Maybe (fromMaybe, mapMaybe)
 import qualified Data.Set as Set
 import qualified Data.Text as T
 import Distribution.ArchHs.Hackage (HackageDB, RawHackageDB)
@@ -33,29 +33,32 @@ import Distribution.ArchHs.Utils (getPkgName, getPkgVersion)
 import qualified Distribution.Hackage.DB as Hackage
 import qualified Distribution.Hackage.DB.Unparsed as Unparsed
 import Distribution.PackageDescription.Parsec (parseGenericPackageDescriptionMaybe)
+import Distribution.PackageDescription.PrettyPrint (showGenericPackageDescription)
+import Distribution.Types.PackageId (PackageIdentifier (..))
 import System.Exit (ExitCode (ExitSuccess))
-import System.Directory (doesDirectoryExist, listDirectory)
+import System.Directory (doesDirectoryExist, findExecutable, listDirectory)
 import System.FilePath (takeExtension, takeFileName)
 import System.Process (readProcessWithExitCode)
 
 defaultSrcDest :: FilePath
 defaultSrcDest = "/var/cache/pacman/src"
 
--- | Cabal files discovered from Git repositories.
+-- | Cabal files discovered from Git and Mercurial repositories.
 --
 -- The key is the Cabal package name and version.
 data GitSourceDB = GitSourceDB
   { gitHackageDB :: HackageDB,
     gitRawDB :: RawHackageDB,
-    gitVersionRepos :: Map.Map PackageName (Map.Map Version FilePath)
+    gitVersionRepos :: GitSourceVersions
   }
 
--- | Versions that were added by the Git fallback rather than Hackage.
-type GitSourceVersions = Map.Map PackageName (Map.Map Version FilePath)
+-- | Repository provenance for versions absent from Hackage.
+type GitSourceVersions = Map.Map PackageName (Map.Map Version PackageVersionSource)
 
 data PackageVersionSource
   = FromHackage
   | FromGitSource FilePath
+  | FromMercurialSource FilePath
   deriving stock (Eq, Ord, Show)
 
 emptyGitSourceDB :: GitSourceDB
@@ -76,7 +79,7 @@ gitSourceVersions source hackage =
 sourceForVersion :: GitSourceVersions -> PackageName -> Version -> PackageVersionSource
 sourceForVersion sources name version =
   case Map.lookup name sources >>= Map.lookup version of
-    Just repository -> FromGitSource repository
+    Just source -> source
     Nothing -> FromHackage
 
 -- | Select requested package names whose exact version is absent from a
@@ -97,7 +100,7 @@ missingPackageNames lookupVersions = mapMaybe missing
           | otherwise -> Nothing
 
 data GitSourceEntry = GitSourceEntry
-  { entryRepository :: FilePath,
+  { entryRepository :: PackageVersionSource,
     entryPackage :: PackageName,
     entryVersion :: Version,
     entryCabal :: GenericPackageDescription,
@@ -106,8 +109,7 @@ data GitSourceEntry = GitSourceEntry
 
 -- | Scan each repository's tags and index all Cabal files found there.
 --
--- This only reads Git objects. It never checks out, fetches, clones, or writes
--- to the source directories.
+-- This never checks out, fetches, or clones a repository.
 loadGitSourceDB :: [FilePath] -> IO GitSourceDB
 loadGitSourceDB sourceDirs = do
   entries <- concat <$> traverse loadSource sourceDirs
@@ -152,64 +154,68 @@ loadGitSourceDBFromNames root names = do
               ]
           matches entry = entry `Set.member` requested
           candidates = [root </> entry | entry <- entries, matches entry]
-      sourceDirs <- filterM isGitDirectory candidates
+      sourceDirs <- filterM doesDirectoryExist candidates
       loadGitSourceDB sourceDirs
-
-isGitDirectory :: FilePath -> IO Bool
-isGitDirectory sourceDir = do
-  bare <- doesDirectoryExist (sourceDir </> "objects")
-  worktree <- doesDirectoryExist (sourceDir </> ".git")
-  pure (bare || worktree)
 
 loadSource :: FilePath -> IO [GitSourceEntry]
 loadSource sourceDir = do
-  exists <- doesDirectoryExist sourceDir
-  if not exists
-    then do
-      printWarn $ "Git source not found:" <+> pretty sourceDir
-      pure []
-    else do
-      printInfo $ "Loading Git source from" <+> pretty sourceDir
-      entries <- loadEntries sourceDir
-      pure entries
+  bare <- doesDirectoryExist (sourceDir </> "objects")
+  worktree <- doesDirectoryExist (sourceDir </> ".git")
+  mercurial <- doesDirectoryExist (sourceDir </> ".hg")
+  case (bare || worktree, mercurial) of
+    (_, True) -> do
+      executable <- findExecutable "hg"
+      case executable of
+        Nothing -> printWarn ("hg is required to read" <+> pretty sourceDir) >> pure []
+        Just _ -> loadEntries "Mercurial" FromMercurialSource hgTags hgFiles
+    (True, _) -> loadEntries "Git" FromGitSource gitTags gitFiles
+    _ -> pure []
+  where
+    loadEntries label source listTags readFiles = do
+      printInfo $ "Loading" <+> label <+> "source from" <+> pretty sourceDir
+      tags <- mapMaybe tagVersion <$> listTags
+      if null tags
+        then printWarn ("No" <+> label <+> "tags found in" <+> pretty sourceDir) >> pure []
+        else fmap concat $ forM tags $ \(ref, version) ->
+          mapMaybe (parseEntry (source $ takeFileName sourceDir) version) <$> readFiles ref
 
-loadEntries :: FilePath -> IO [GitSourceEntry]
-loadEntries sourceDir = do
-  tags <- gitLines sourceDir ["for-each-ref", "--sort=refname", "--format=%(refname:short)", "refs/tags"]
-  if null tags
-    then do
-      printWarn $ "No Git tags found in" <+> pretty sourceDir
-      pure []
-    else fmap concat $ forM tags $ \ref -> do
-      tree <- gitLines sourceDir ["ls-tree", "-r", "--name-only", ref]
-      fmap concat $
-        forM (filter ((== ".cabal") . takeExtension) tree) $ \path -> do
-          content <- gitText sourceDir ["show", ref <> ":" <> path]
-          pure $
-            case parseGenericPackageDescriptionMaybe (encodeUtf8 $ T.pack content) of
-              Just cabalFile ->
-                [ GitSourceEntry
-                    (takeFileName sourceDir)
-                    (getPkgName $ packageDescription cabalFile)
-                    (getPkgVersion $ packageDescription cabalFile)
-                    cabalFile
-                    (encodeUtf8 $ T.pack content)
-                ]
-              Nothing -> []
+    parseEntry source version content = do
+      let bytes = encodeUtf8 content
+      cabalFile <- parseGenericPackageDescriptionMaybe bytes
+      let desc = packageDescription cabalFile
+          name = getPkgName desc
+          -- Raw database consumers reparse the Cabal file independently.
+          tagged = cabalFile {packageDescription = desc {package = PackageIdentifier name version}}
+          raw = if version == getPkgVersion desc then bytes else encodeUtf8 $ T.pack $ showGenericPackageDescription tagged
+      pure $ GitSourceEntry source name version tagged raw
 
-gitLines :: FilePath -> [String] -> IO [String]
-gitLines sourceDir args = maybe [] lines <$> git sourceDir args
+    git args = runVcs "git" ("-C" : sourceDir : args)
+    gitTags = do
+      tags <- lines <$> git ["for-each-ref", "--sort=refname", "--format=%(refname:strip=2)", "refs/tags"]
+      pure [("refs/tags/" <> tag, tag) | tag <- tags]
+    gitFiles ref = do
+      tree <- lines <$> git ["ls-tree", "-r", "--name-only", ref]
+      forM (filter ((== ".cabal") . takeExtension) tree) $ \path ->
+        T.pack <$> git ["show", ref <> ":" <> path]
 
-gitText :: FilePath -> [String] -> IO String
-gitText sourceDir args = maybe "" id <$> git sourceDir args
+    hg args = runVcs "hg" ("--cwd" : sourceDir : args)
+    hgTags = do
+      tags <- lines <$> hg ["tags", "-T", "{node} {tag}\\n"]
+      pure [(node, tag) | [node, tag] <- map words tags]
+    hgFiles node = do
+      output <- hg ["cat", "-r", node, "-T", "{data}\\0", "glob:**.cabal"]
+      pure $ filter (not . T.null) $ T.splitOn "\0" $ T.pack output
 
-git :: FilePath -> [String] -> IO (Maybe String)
-git sourceDir args = do
-  (exitCode, output, _) <- readProcessWithExitCode "git" ("-C" : sourceDir : args) ""
-  pure $
-    case exitCode of
-      ExitSuccess -> Just output
-      _ -> Nothing
+    runVcs command args = do
+      (exitCode, output, _) <- readProcessWithExitCode command args ""
+      pure $ if exitCode == ExitSuccess then output else ""
+
+tagVersion :: (String, String) -> Maybe (String, Version)
+tagVersion (ref, tag) = do
+  let release = T.pack $ fromMaybe tag $ stripPrefix "v" tag
+      number = fromMaybe release $ T.stripSuffix "-release" release
+  version <- simpleParsec (T.unpack number)
+  if T.pack (prettyShow version) == number then Just (ref, version) else Nothing
 
 mergeGitSourceDB :: GitSourceDB -> HackageDB -> RawHackageDB -> (HackageDB, RawHackageDB)
 mergeGitSourceDB source hackage raw =

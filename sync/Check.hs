@@ -216,20 +216,10 @@ prettyNewerVersions gitVersions verbose archName rawArchVersion hackageName arch
             <+> hackageSourceLabel
             <+> newerVersionVerb
       | otherwise =
-          case gitRepositories of
+          case sourceLabel <$> Set.toList newerVersionSources of
             [] -> hackageSourceLabel <+> newerVersionVerb
-            [repository]
-              | not hasHackageSource -> gitSourceLabel repository <+> newerVersionVerb
-              | otherwise -> hackageSourceLabel <+> "and" <+> gitSourceLabel repository <+> "have" <+> newerVersionCount
-            repositories
-              | not hasHackageSource -> gitSourcesLabel repositories <+> "have" <+> newerVersionCount
-              | otherwise -> hackageSourceLabel <+> "and" <+> gitSourcesLabel repositories <+> "have" <+> newerVersionCount
-
-    hasHackageSource = Set.member FromHackage newerVersionSources
-    gitRepositories =
-      [ repository
-        | FromGitSource repository <- Set.toList newerVersionSources
-      ]
+            [label] -> label <+> newerVersionVerb
+            labels -> hsep (punctuate " and" labels) <+> "have" <+> newerVersionCount
 
     newerVersionVerb =
       if length hackageVersions == 1
@@ -242,10 +232,11 @@ prettyNewerVersions gitVersions verbose archName rawArchVersion hackageName arch
         else "newer versions"
 
     hackageSourceLabel = annCyan "Hackage"
-    gitSourceLabel repository =
+    sourceLabel FromHackage = hackageSourceLabel
+    sourceLabel (FromGitSource repository) =
       annCyan "Git repo" <+> annMagneta (pretty repository)
-    gitSourcesLabel repositories =
-      annCyan "Git repos" <+> hsep (punctuate comma $ annMagneta . pretty <$> repositories)
+    sourceLabel (FromMercurialSource repository) =
+      annCyan "Mercurial repo" <+> annMagneta (pretty repository)
 
     versionOf (NewerVersion version _) = version
     versionOf (UncheckedVersion version _) = version
