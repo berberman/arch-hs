@@ -350,8 +350,32 @@ tag's numeric version, ignoring an optional `v` prefix and `-release` suffix.
 Other tags are skipped. For example, `hedgewars` supplies `hedgewars-server`
 version `1.0.3` from the Mercurial tag `1.0.3-release`.
 
+If a tagged file declares a newer `cabal-version` than the local parser supports,
+arch-hs retries it in memory using the highest supported specification. It warns
+about affected releases and skips files that still fail to parse. The source
+repository and Hackage index stay unchanged. The older parser may overlook
+newer syntax, so a successful dependency check does not guarantee a working build.
+
 For example, `elm-compiler` resolves to the Hackage package `elm`, so either
 `elm` or `elm-compiler` can name its source directory.
+
+### Compiler Compatibility Warnings
+
+`arch-hs-sync check --depcheck` and `arch-hs-plan` check the active components'
+language editions, extensions and `ghc-options` against the target GHC. They use
+`ghc --supported-languages` when the local compiler matches the target. Otherwise
+they check a limited list of known introduction versions. A plan that updates
+GHC uses the proposed compiler for the selected packages and repository rebuilds.
+
+For Git and Mercurial releases the tools also look for single-line `LANGUAGE`
+and `OPTIONS_GHC` pragmas in declared modules and entry points. They search
+the selected revisions together in each repository without checking them out.
+Hackage-only releases get metadata checks. CPP branches can cause false
+warnings, and generated code or multiline pragmas can escape detection.
+
+Warnings leave dependency counts, solver choices and exit status unchanged.
+Sync marks otherwise compatible versions with `(deps ok, GHC warning)` and
+groups affected releases when they share a source location.
 
 ### Trace
 

@@ -23,7 +23,7 @@ import Diff (CabalSource (..), diffCabal, inRange)
 import Distribution.ArchHs.Core (getDependencies)
 import Distribution.ArchHs.Exception
 import Distribution.ArchHs.ExtraDB (defaultExtraDBPath, loadExtraDB)
-import Distribution.ArchHs.GitSource (GitSourceVersions, PackageVersionSource (..), gitSourceVersions, loadGitSourceDBFromNames, mergeGitSourceDB, missingPackageNames)
+import Distribution.ArchHs.GitSource (GitSourceVersions, PackageVersionSource (..), SourceLocations, gitSourceVersions, loadGitSourceDBFromNames, mergeGitSourceDB, missingPackageNames, sourceLocations)
 #ifdef ALPM
 import Distribution.ArchHs.ExtraDB (loadExtraDBFFI)
 #endif
@@ -35,10 +35,11 @@ import qualified Distribution.ArchHs.PkgBuild as PkgBuild
 import Distribution.ArchHs.PkgDesc (parseDescEntry)
 import Distribution.ArchHs.RDepCheck (DepSrc (..), ReverseDep (..))
 import Distribution.ArchHs.Types
+import Distribution.CabalSpecVersion (cabalSpecLatest, showCabalSpecVersion)
 import qualified Distribution.Hackage.DB.Parsed as Hackage
 import qualified Distribution.Hackage.DB.Unparsed as RawHackage
 import Distribution.Package (packageName, packageVersion)
-import Distribution.PackageDescription (GenericPackageDescription, packageDescription)
+import Distribution.PackageDescription (GenericPackageDescription, packageDescription, specVersion)
 import Distribution.PackageDescription.Parsec (parseGenericPackageDescriptionMaybe)
 import Distribution.Parsec (simpleParsec)
 import Distribution.Types.Flag (lookupFlagAssignment, mkFlagName)
@@ -891,6 +892,120 @@ main = hspec $ do
         RawHackage.cabalFile (RawHackage.versions (revision0 Map.! name) Map.! version) `shouldBe` B8.empty
 
   describe "Repository source fallback" $ do
+    it "groups Git extension warnings by tag, checking only active modules in the right package" $ do
+      let (_, _, extra, name) = syncDepCheckDBs [] []
+          metadata = sourceCabal "Diff" "1.1" <> unlines
+            [ "  hs-source-dirs: src", "  exposed-modules: Diff.Example",
+              "  if impl(ghc >=9.12)", "    other-modules: Future",
+              "executable disabled", "  buildable: False", "  main-is: Disabled.hs"
+            ]
+          files =
+            [ ("pkg/Diff.cabal", metadata),
+              ("pkg/src/Diff/Example.hs", "-- {-# LANGUAGE NamedDefaults #-}\n{-# LANGUAGE CPP, MultilineStrings #-}\n"),
+              ("pkg/src/Future.hs", "{-# LANGUAGE OrPatterns #-}"),
+              ("pkg/Disabled.hs", "{-# LANGUAGE RequiredTypeArguments #-}"),
+              ("src/Diff/Example.hs", "{-# LANGUAGE ExtendedLiterals #-}"),
+              ("worker/Diff.cabal", sourceCabal "Diff" "1.1" <> "  build-depends: missing-worker-dep\n")
+            ]
+      withGitSourceRepo "Diff" files "v1.1" $ \repo -> do
+        callProcess "git" ["-C", repo, "tag", "2.0-release"]
+        writeFile (repo </> "pkg/src/Diff/Example.hs") ""
+        source <- loadGitSourceDBFromNames (takeDirectory repo) [name]
+        let (hackage, raw) = mergeGitSourceDB source Map.empty Map.empty
+            check depCheck locations = captureStdout $ runSyncCheckWithSources (gitSourceVersions source Map.empty)
+              locations extra hackage raw (SyncOptions.CheckOptions False depCheck False Nothing False)
+        (result, output) <- check True (sourceLocations source Map.empty)
+        show result `shouldBe` "Right ()"
+        output `shouldContain` "1.1 (deps ok, GHC warning)"
+        output `shouldContain` "Diff 1.1, 2.0 uses MultilineStrings"
+        output `shouldContain` "requires GHC >=9.12.1"
+        output `shouldContain` "pkg/src/Diff/Example.hs:2"
+        forM_ ["NamedDefaults", "OrPatterns", "RequiredTypeArguments", "ExtendedLiterals"] $ \ext ->
+          output `shouldNotContain` ext
+        (_, plain) <- check False (sourceLocations source Map.empty)
+        plain `shouldNotContain` "MultilineStrings"
+        (_, hackageOnly) <- check True (sourceLocations source raw)
+        hackageOnly `shouldNotContain` "MultilineStrings"
+
+    it "checks OPTIONS_GHC in an executable from a Mercurial release" $
+      withSourceDirectory "Diff" $ \repo -> do
+        let hg args = callProcess "hg" ("--cwd" : repo : args)
+            (_, _, extra, name) = syncDepCheckDBs [] []
+        hg ["init"]
+        writeFile (repo </> "Diff.cabal") $ sourceCabal "Diff" "1.0" <> "executable tool\n  main-is: Run.hs\n"
+        writeFile (repo </> "Run.hs") "{-# OPTIONS_GHC -Wall -XExtendedLiterals #-}\n"
+        hg ["commit", "-Aq", "-u", "arch-hs", "-m", "release"]
+        hg ["tag", "-u", "arch-hs", "1.1-release"]
+        source <- loadGitSourceDBFromNames (takeDirectory repo) [name]
+        let (hackage, raw) = mergeGitSourceDB source Map.empty Map.empty
+        (result, output) <- captureStdout $ runSyncCheckWithSources (gitSourceVersions source Map.empty)
+          (sourceLocations source Map.empty) extra hackage raw (SyncOptions.CheckOptions False True False Nothing False)
+        show result `shouldBe` "Right ()"
+        output `shouldContain` "Diff 1.1 uses ExtendedLiterals"
+        output `shouldContain` "Run.hs:1"
+
+    it "retries newer Git cabal-version declarations for both sync and reverse dependency checks" $ do
+      let name = mkPackageName "oama"
+          version = parseVersion "0.19.0"
+          body = unlines ["name: oama", "version: 0.19.0", "library", "  build-depends: Diff <2"]
+          content = "cabal-version:      999.0\n" <> body
+          supported = showCabalSpecVersion cabalSpecLatest
+      withGitSourceRepo "oama" [("oama.cabal", content)] "0.19.0" $ \repo -> do
+        callProcess "git" ["-C", repo, "tag", "v0.20.0"]
+        (source, output) <- captureStdout $ loadGitSourceDBFromNames (takeDirectory repo) [name]
+        let (hackage, raw) = mergeGitSourceDB source Map.empty Map.empty
+            (_, _, extra, target) = syncDepCheckDBs [] [("oama", [Run], "<2")]
+            installed = Map.adjust (\desc -> desc {_version = "0.19.0"}) (toArchLinuxName name) extra
+        output `shouldContain` ("Using cabal-version " <> supported <> " for oama 0.19.0, 0.20.0")
+        output `shouldContain` "999.0 is unsupported"
+        specVersion (packageDescription $ Hackage.cabalFile $ hackage Map.! name Map.! version) `shouldBe` cabalSpecLatest
+        RawHackage.cabalFile (RawHackage.versions (raw Map.! name) Map.! version)
+          `shouldBe` B8.pack ("cabal-version: " <> supported <> "\n" <> body)
+        case runGetCabalIncludingDeprecated raw name (parseVersion "0.20.0") of
+          Right cabalFile -> packageVersion (packageDescription cabalFile) `shouldBe` parseVersion "0.20.0"
+          Left err -> expectationFailure $ show err
+        result <- runRdepCheck installed raw (Just $ parseVersion "2.0") target
+        case result of
+          Right counts -> counts `shouldBe` RDepCheck.FailureCounts 1 0
+          Left err -> expectationFailure $ show err
+        readFile (repo </> "oama.cabal") `shouldReturn` content
+
+    it "keeps supported files unchanged and skips invalid files even after a retry" $ do
+      let name = mkPackageName "example"
+          content = sourceCabal "example" "1.0"
+          files =
+            [ ("example.cabal", content),
+              ("broken.cabal", "cabal-version: 999.0\nname: broken\nversion: invalid\n"),
+              ("invalid.cabal", "cabal-version: 3.2\nname: invalid\nversion: 1.0\n")
+            ]
+      withGitSourceRepo "example" files "1.0" $ \repo -> do
+        (source, output) <- captureStdout $ loadGitSourceDBFromNames (takeDirectory repo) [name]
+        let (hackage, raw) = mergeGitSourceDB source Map.empty Map.empty
+        Map.keys hackage `shouldBe` [name]
+        Map.keys raw `shouldBe` [name]
+        RawHackage.cabalFile (RawHackage.versions (raw Map.! name) Map.! parseVersion "1.0") `shouldBe` B8.pack content
+        output `shouldNotContain` "Using cabal-version"
+        output `shouldContain` "Skipping metadata from example 1.0"
+        output `shouldContain` "999.0"
+        output `shouldNotContain` "cabal-version 3.2"
+
+    it "retries newer Mercurial metadata and keeps the release tag version" $
+      withSourceDirectory "example" $ \repo -> do
+        let hg args = callProcess "hg" ("--cwd" : repo : args)
+            name = mkPackageName "example"
+            version = parseVersion "1.2"
+        hg ["init"]
+        writeFile (repo </> "example.cabal") "cabal-version: 999.0\nname: example\nversion: 0.1\nlibrary\n"
+        hg ["commit", "-Aq", "-u", "arch-hs", "-m", "release"]
+        hg ["tag", "-u", "arch-hs", "1.2-release"]
+        (source, output) <- captureStdout $ loadGitSourceDBFromNames (takeDirectory repo) [name]
+        let (_, raw) = mergeGitSourceDB source Map.empty Map.empty
+        output `shouldContain` "for example 1.2"
+        gitSourceVersions source Map.empty `shouldBe` Map.singleton name (Map.singleton version (FromMercurialSource "example"))
+        case runGetCabalIncludingDeprecated raw name version of
+          Right cabalFile -> packageVersion (packageDescription cabalFile) `shouldBe` version
+          Left err -> expectationFailure $ show err
+
     it "reads tagged Hedgewars server metadata from Mercurial and ignores untagged tip" $
       withSourceDirectory "hedgewars" $ \repo -> do
         let hg args = callProcess "hg" ("--cwd" : repo : args)
@@ -1051,7 +1166,7 @@ main = hspec $ do
               }
           extra = Map.singleton archName desc
           options = SyncOptions.CheckOptions False False True Nothing False
-      (result, output) <- captureStdout $ runSyncCheckWithGitVersions gitVersions extra hackage raw options
+      (result, output) <- captureStdout $ runSyncCheckWithSources gitVersions Map.empty extra hackage raw options
       show result `shouldBe` "Right ()"
       output `shouldContain` "Git"
       output `shouldContain` "postgrest-git"
@@ -1412,10 +1527,10 @@ runSyncCheck extra hackage raw includeGHC depCheck =
 
 runSyncCheckWithOptions :: ExtraDB -> Hackage.HackageDB -> RawHackage.HackageDB -> SyncOptions.CheckOptions -> IO (Either MyException ())
 runSyncCheckWithOptions extra hackage raw options =
-  runSyncCheckWithGitVersions Map.empty extra hackage raw options
+  runSyncCheckWithSources Map.empty Map.empty extra hackage raw options
 
-runSyncCheckWithGitVersions :: GitSourceVersions -> ExtraDB -> Hackage.HackageDB -> RawHackage.HackageDB -> SyncOptions.CheckOptions -> IO (Either MyException ())
-runSyncCheckWithGitVersions gitVersions extra hackage raw options =
+runSyncCheckWithSources :: GitSourceVersions -> SourceLocations -> ExtraDB -> Hackage.HackageDB -> RawHackage.HackageDB -> SyncOptions.CheckOptions -> IO (Either MyException ())
+runSyncCheckWithSources gitVersions locations extra hackage raw options =
   runM
     . runError @MyException
     . evalState (Map.empty :: Map.Map PackageName [VersionRange])
@@ -1425,7 +1540,7 @@ runSyncCheckWithGitVersions gitVersions extra hackage raw options =
     . runReader raw
     . runReader hackage
     . runReader extra
-    $ Sync.check gitVersions options
+    $ Sync.check gitVersions locations options
 
 syncDescEntry :: String -> ArchLinuxVersion -> Maybe String -> Text.Text
 syncDescEntry package version buildDate =
@@ -1595,7 +1710,7 @@ runSyncDepCheckDBs verbose (hackage, raw, extra, name) = do
       $ do
         versions <- getNewerVersions name currentVersion
         (checked, skipped) <- Sync.checkNewerVersions True name currentVersion versions
-        pure (show $ Sync.prettyNewerVersions Map.empty verbose (toArchLinuxName name) "1.0-7" name currentVersion checked, length skipped)
+        pure (show $ Sync.prettyNewerVersions Map.empty verbose (toArchLinuxName name) "1.0-7" name currentVersion checked Map.empty, length skipped)
   case result of
     Right (output, skipped) -> do
       skipped `shouldBe` 0

@@ -11,6 +11,7 @@ import qualified Data.Map.Strict as Map
 import qualified Data.Set as Set
 import Distribution.ArchHs.DepCheck
 import Distribution.ArchHs.Exception
+import Distribution.ArchHs.Extensions
 import Distribution.ArchHs.GitSource
 import Distribution.ArchHs.Hackage
 import Distribution.ArchHs.Internal.Prelude
@@ -29,7 +30,8 @@ data CheckResult = CheckResult
   { depFailures :: [DependencyFailure],
     existingDepFailures :: [DependencyFailure],
     rdepFailures :: [ReverseDependencyFailure],
-    existingRdepFailures :: [ReverseDependencyFailure]
+    existingRdepFailures :: [ReverseDependencyFailure],
+    requiredExtensions :: ExtensionRequirements
   }
 
 data ReverseDependencyFailure = ReverseDependencyFailure ArchLinuxName DepSrc VersionRange
@@ -48,9 +50,10 @@ check ::
     ]
     r =>
   GitSourceVersions ->
+  SourceLocations ->
   CheckOptions ->
   Sem r ()
-check gitVersions CheckOptions {..} = do
+check gitVersions locations CheckOptions {..} = do
   extra <- ask @ExtraDB
   let providedByGHC = ghcProvidedPackages extra
   linked <- sortPackages optSort optReverse <$> linkedHaskellPackageDescs
@@ -66,12 +69,22 @@ check gitVersions CheckOptions {..} = do
                     then pure ([], [])
                     else do
                       (newerVersions, skipped) <- checkNewerVersions optDepCheck hackageName archVersion hackageVersions
-                      pure ([prettyNewerVersions gitVersions optVerbose archName (_rawVersion desc) hackageName archVersion newerVersions], skipped)
+                      pure ([(archName, _rawVersion desc, hackageName, archVersion, newerVersions)], skipped)
             _ -> pure ([], [])
       )
       linked
-  let result = concatMap fst checked
+  let packages = concatMap fst checked
+      candidates = [((name, version), requiredExtensions details)
+                   | (_, _, name, _, versions) <- packages, NewerVersion version (Just details) <- versions]
       skipped = uniqueSkippedReverseDeps $ concatMap snd checked
+  compiler <- ask @Version
+  warnings <- embed $ checkExtensions compiler locations candidates
+  let result =
+        [ prettyNewerVersions gitVersions optVerbose archName rawVersion name current versions issues
+            <> foldMap (\warning -> line <> indent 2 warning) (prettyExtensionWarnings compiler name issues)
+          | (archName, rawVersion, name, current, versions) <- packages,
+            let issues = Map.findWithDefault Map.empty name warnings
+        ]
   mapM_ (printWarn . prettySkippedReverseDep) skipped
   if null result
     then printSuccess "Finished checking"
@@ -140,6 +153,7 @@ checkNewerVersions True hackageName archVersion hackageVersions = do
         Left err -> pure $ UncheckedVersion hackageVersion err
         Right cabal -> do
           (depends, makeDepends) <- dependencyFailuresByCategory cabal
+          extensions <- extensionRequirements cabal
           let (newDepends, oldDepends) = classifyDependencyFailures currentDepends depends
               (newMakeDepends, oldMakeDepends) = classifyDependencyFailures currentMakeDepends makeDepends
               (newRdepFailures, oldRdepFailures) =
@@ -154,7 +168,8 @@ checkNewerVersions True hackageName archVersion hackageVersions = do
                     { depFailures = newDepends <> newMakeDepends,
                       existingDepFailures = oldDepends <> oldMakeDepends,
                       rdepFailures = newRdepFailures,
-                      existingRdepFailures = oldRdepFailures
+                      existingRdepFailures = oldRdepFailures,
+                      requiredExtensions = extensions
                     }
               )
   pure (newerVersions, skipped)
@@ -184,8 +199,8 @@ rdepFailureDetails version reverseDeps =
       (src, range) <- versionFailures (Just version) ranges
     ]
 
-prettyNewerVersions :: GitSourceVersions -> Bool -> ArchLinuxName -> ArchLinuxVersion -> PackageName -> Version -> [NewerVersion] -> Doc AnsiStyle
-prettyNewerVersions gitVersions verbose archName rawArchVersion hackageName archVersion hackageVersions =
+prettyNewerVersions :: GitSourceVersions -> Bool -> ArchLinuxName -> ArchLinuxVersion -> PackageName -> Version -> [NewerVersion] -> ExtensionWarnings -> Doc AnsiStyle
+prettyNewerVersions gitVersions verbose archName rawArchVersion hackageName archVersion hackageVersions warnings =
   base <> verboseDetails
   where
     base =
@@ -197,7 +212,7 @@ prettyNewerVersions gitVersions verbose archName rawArchVersion hackageName arch
         <> comma
           <+> "but"
           <+> newerSourcePhrase
-          <+> hsep (punctuate comma $ prettyNewerVersion <$> hackageVersions)
+          <+> hsep (punctuate comma $ prettyNewerVersion warnings <$> hackageVersions)
 
     currentVersionSource = sourceForVersion gitVersions hackageName archVersion
     newerVersionSources =
@@ -260,15 +275,16 @@ pkgrelSuffix rawVersion =
         [_epoch, versionRelease] -> versionRelease
         _ -> rawVersion
 
-prettyNewerVersion :: NewerVersion -> Doc AnsiStyle
-prettyNewerVersion (UncheckedVersion version _) =
+prettyNewerVersion :: ExtensionWarnings -> NewerVersion -> Doc AnsiStyle
+prettyNewerVersion _ (UncheckedVersion version _) =
   annRed $ viaPretty version <+> parens "unchecked: cabal parse failed"
-prettyNewerVersion (NewerVersion version Nothing) = annGreen $ viaPretty version
-prettyNewerVersion (NewerVersion version (Just CheckResult {depFailures = [], existingDepFailures = [], rdepFailures = [], existingRdepFailures = []})) =
-  annGreen $ viaPretty version <+> parens "ok"
-prettyNewerVersion (NewerVersion version (Just failures@CheckResult {depFailures = [], rdepFailures = []})) =
+prettyNewerVersion _ (NewerVersion version Nothing) = annGreen $ viaPretty version
+prettyNewerVersion warnings (NewerVersion version (Just CheckResult {depFailures = [], existingDepFailures = [], rdepFailures = [], existingRdepFailures = []}))
+  | Map.member version warnings = annYellow $ viaPretty version <+> parens "deps ok, GHC warning"
+  | otherwise = annGreen $ viaPretty version <+> parens "ok"
+prettyNewerVersion _ (NewerVersion version (Just failures@CheckResult {depFailures = [], rdepFailures = []})) =
   annYellow $ viaPretty version <+> parens ("existing:" <+> prettyCheckFailures failures)
-prettyNewerVersion (NewerVersion version (Just failures)) =
+prettyNewerVersion _ (NewerVersion version (Just failures)) =
   annRed $ viaPretty version <+> parens ("blocked:" <+> prettyCheckFailures failures)
 
 prettyCheckFailures :: CheckResult -> Doc AnsiStyle

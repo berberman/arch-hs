@@ -11,7 +11,7 @@ import Control.Monad (unless)
 import qualified Data.Map.Strict as Map
 import Distribution.ArchHs.Core (subsumeGHCVersion)
 import Distribution.ArchHs.Exception
-import Distribution.ArchHs.GitSource (GitSourceVersions, gitSourceVersions, mergeGitSourceDB, missingPackageNames)
+import Distribution.ArchHs.GitSource (GitSourceVersions, SourceLocations, gitSourceVersions, mergeGitSourceDB, missingPackageNames, sourceLocations)
 import Distribution.ArchHs.Hackage
 import Distribution.ArchHs.Internal.Prelude
 import Distribution.ArchHs.Name (isGHCLibs, isHaskellPackage, toHackageName)
@@ -29,12 +29,13 @@ main = runArgsParser >>= runMode
 
 runCheck ::
   GitSourceVersions ->
+  SourceLocations ->
   ExtraDB ->
   HackageDB ->
   RawHackageDB ->
   CheckOptions ->
   IO (Either MyException ())
-runCheck gitVersions extra hackage rawHackage options@CheckOptions {..} =
+runCheck gitVersions locations extra hackage rawHackage options@CheckOptions {..} =
   ( runFinal
       . embedToFinal @IO
       . errorToIOFinal
@@ -46,8 +47,8 @@ runCheck gitVersions extra hackage rawHackage options@CheckOptions {..} =
       . runReader extra
   )
     ( if optDepCheck
-        then subsumeGHCVersion $ check gitVersions options
-        else runReader nullVersion $ check gitVersions options
+        then subsumeGHCVersion $ check gitVersions locations options
+        else runReader nullVersion $ check gitVersions locations options
     )
 
 runSubmit ::
@@ -122,7 +123,7 @@ runMode = \case
     source <- loadGitSourceDBFromOptions optHackage sourceNames
     let (hackage, rawHackage) = mergeGitSourceDB source hackage0 rawHackage0
         gitVersions = gitSourceVersions source hackage0
-    runCheck gitVersions extra hackage rawHackage options & printAppResult
+    runCheck gitVersions (sourceLocations source rawHackage0) extra hackage rawHackage options & printAppResult
   List ExtraDBOptions {..} ListOptions {..} -> do
     extra <- loadExtraDBFromOptions
     putStrLn $

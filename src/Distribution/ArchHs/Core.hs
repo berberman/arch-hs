@@ -11,6 +11,7 @@
 module Distribution.ArchHs.Core
   ( getDependencies,
     cabalToPkgBuild,
+    evalComponent,
     evalConditionTree,
     subsumeGHCVersion,
 
@@ -79,7 +80,15 @@ evalConditionTree ::
   GenericPackageDescription ->
   CondTree ConfVar [Dependency] k ->
   Sem r BuildInfo
-evalConditionTree cabal cond = do
+evalConditionTree cabal cond = (^. L.buildInfo) <$> evalComponent cabal cond
+
+-- Source checks also need the modules and entry points of the selected branches.
+evalComponent ::
+  (HasCallStack, Semigroup k, Members [KnownGHCVersion, FlagAssignmentsEnv, Trace] r) =>
+  GenericPackageDescription ->
+  CondTree ConfVar [Dependency] k ->
+  Sem r k
+evalComponent cabal cond = do
   flagAssignments <- ask
   let name = getPkgName' cabal
       packageFlags = genPackageFlags cabal
@@ -89,7 +98,7 @@ evalConditionTree cabal cond = do
   trace' $ "Flags: " <> show thisFlag
   traceCallStack
   ghcVersion <- ask
-  return $ (^. L.buildInfo) . snd $ simplifyCondTree (archEnv ghcVersion thisFlag) cond
+  return $ snd $ simplifyCondTree (archEnv ghcVersion thisFlag) cond
 
 -----------------------------------------------------------------------------
 

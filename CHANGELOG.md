@@ -5,6 +5,12 @@ The changelog is available [on GitHub][2].
 
 ## Unreleased
 
+- Warn about language editions and extensions unsupported by the target GHC in `arch-hs-sync check --depcheck` and `arch-hs-plan`, including source pragmas in cached Git and Mercurial releases
+
+- Use the same Cabal file for dependency checks and source paths when a repository contains multiple files for the same package and version
+
+- Retry Git and Mercurial metadata that declares a newer `cabal-version` using the highest supported specification and warn about affected releases
+
 - Align `arch-hs-sync check --depcheck` with `arch-hs-plan` by reporting upper bounds already exceeded by existing dependencies as `dep-old` warnings
 
 - Print `bumppkg <pkgbase> <newversion> 0` for each planned Arch package base before `dorebuild` in `arch-hs-plan`

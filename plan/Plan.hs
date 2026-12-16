@@ -5,7 +5,7 @@
 {-# LANGUAGE TypeApplications #-}
 {-# LANGUAGE TupleSections #-}
 
-module Plan (PlanResult (..), PlanProblem (..), planUpdates, planIsReady, prettyPlanResult, comparePlanRevisions, comparePlanDiffs) where
+module Plan (PlanResult (..), PlanProblem (..), planUpdates, planIsReady, prettyPlanResult, comparePlanRevisions, comparePlanDiffs, checkPlanExtensions) where
 
 import Control.Monad (foldM, forM, forM_, unless)
 import Data.Foldable (toList)
@@ -18,7 +18,9 @@ import qualified Data.Set as Set
 import Diff (cabalDiffWith)
 import Distribution.ArchHs.DepCheck (DirectDependencies (..), VersionedList, directDependencyComponents, existingRangeFailure)
 import Distribution.ArchHs.Exception
+import Distribution.ArchHs.Extensions
 import Distribution.ArchHs.ExtraDB (versionInExtra)
+import Distribution.ArchHs.GitSource (SourceLocations)
 import Distribution.ArchHs.Hackage
 import Distribution.ArchHs.Internal.Prelude
 import Distribution.ArchHs.Local (ghcLibList)
@@ -55,6 +57,7 @@ data PlanResult = PlanResult
     planWarnings :: [PlanProblem],
     plansTried :: Int,
     planToolchain :: Maybe Toolchain,
+    planExtensionNotes :: [Doc AnsiStyle],
     planDiffNotes :: [Doc AnsiStyle],
     planRevisionNotes :: [Doc AnsiStyle],
     planSearchNotes :: [Doc AnsiStyle]
@@ -325,6 +328,7 @@ search releases solve installed choices = do
                       planWarnings = warnings,
                       plansTried = tried + 1,
                       planToolchain = cachedToolchain dependencies',
+                      planExtensionNotes = [],
                       planDiffNotes = [],
                       planRevisionNotes = [],
                       planSearchNotes = []
@@ -618,6 +622,7 @@ optimizePartial releases requested initial tried best = do
                       planWarnings = warnings,
                       plansTried = searched,
                       planToolchain = cachedToolchain finalDependencies,
+                      planExtensionNotes = [],
                       planDiffNotes = [],
                       planRevisionNotes = [],
                       planSearchNotes = []
@@ -1235,6 +1240,24 @@ revisionOwners extra plan = filter (\(name, _) -> name /= "ghc" || not (isJust $
 type RevisionRanges = Map.Map (DepSrc, PackageName) (VersionRange, String, Doc AnsiStyle)
 type RevisionView = Either MyException RevisionRanges
 
+-- Check only the final selection. A compiler change also rebuilds the
+-- repository packages whose bounds we checked against the new toolchain.
+checkPlanExtensions :: PlanEffects r => SourceLocations -> PlanResult -> Sem r PlanResult
+checkPlanExtensions locations plan = do
+  installed <- ask @Version
+  extra <- ask @ExtraDB
+  let compiler = maybe installed toolchainVersion $ planToolchain plan
+      selected = case planToolchain plan of
+        Nothing -> Map.toList $ planVersions plan
+        Just _ -> revisionOwners extra plan
+  candidates <- forM selected $ \key@(name, version) -> do
+    parsed <- try @MyException $ getCabalIncludingDeprecated name version
+    case parsed of
+      Left _ -> pure Nothing
+      Right cabal -> Just . (key,) <$> local @Version (const compiler) (extensionRequirements cabal)
+  warnings <- embed $ checkExtensions compiler locations (catMaybes candidates)
+  pure plan {planExtensionNotes = concatMap (uncurry $ prettyExtensionWarnings compiler) $ Map.toList warnings}
+
 comparePlanDiffs :: PlanEffects r => RawHackageDB -> PlanResult -> Sem r PlanResult
 comparePlanDiffs original plan = do
   extra <- ask @ExtraDB
@@ -1376,6 +1399,7 @@ prettyPlanResult result@PlanResult {..} =
          ]
       <> (prettyProblem <$> planProblems)
       <> (prettyWarning <$> planWarnings)
+      <> planExtensionNotes
       <> [line <> vsep planSearchNotes | not $ null planSearchNotes]
       <> [line <> vsep planRevisionNotes | not $ null planRevisionNotes]
       <> [line <> "Package diffs (revision 0):" <> line <> vsep (punctuate line planDiffNotes) | not $ null planDiffNotes]
@@ -1398,7 +1422,7 @@ prettyPlanResult result@PlanResult {..} =
     status
       | not $ planIsReady result = annRed "Blocked update set"
       | any unchecked planWarnings = annYellow "Update plan ready (with unchecked packages)"
-      | not $ null planWarnings = annYellow "Update plan ready (with warnings)"
+      | not (null planWarnings && null planExtensionNotes) = annYellow "Update plan ready (with warnings)"
       | otherwise = annGreen "Update plan ready"
     unchecked (UncheckedReverseDependency _ _ _) = True
     unchecked (UncheckedCompilerTool _ _ _) = True

@@ -1210,6 +1210,42 @@ spec = describe "coordinated update planner" $ do
           _ -> expectationFailure "expected invalid plan request to be rejected"
 
   describe "GHC toolchains" $ do
+    it "warns about active Cabal extensions without changing the chosen plan" $ do
+      let body =
+            [ "flag future", "  default: False",
+              "library", "  default-language: GHC2024",
+              "  default-extensions: MultilineStrings", "  other-extensions: OrPatterns",
+              "  ghc-options: -XRequiredTypeArguments",
+              "  if flag(future)", "    default-extensions: NamedDefaults",
+              "executable unused", "  buildable: False", "  main-is: Main.hs", "  ghc-options: -XExtendedLiterals"
+            ]
+          (extra, raw) = fixture [("alpha", [], [("1.1", body)])]
+      plan <- requireResult =<< runDB True [("alpha", Nothing)] extra raw
+      result <- runExtensionCheck extra raw plan
+      assertWorking result [("alpha", "1.1")]
+      let output = show $ Plan.prettyPlanResult result
+      output `shouldContain` "Update plan ready (with warnings)"
+      forM_ ["GHC2024", "MultilineStrings", "OrPatterns", "RequiredTypeArguments"] $ \ext ->
+        output `shouldContain` ("alpha 1.1 uses " <> ext)
+      output `shouldNotContain` "NamedDefaults"
+      output `shouldNotContain` "ExtendedLiterals"
+
+    it "checks installed packages against the proposed compiler and its conditional branches" $ do
+      let body =
+            [ "library", "  default-extensions: ExtendedLiterals",
+              "  if impl(ghc >=9.8)", "    ghc-options: -XMultilineStrings",
+              "  else", "    ghc-options: -XOrPatterns"
+            ]
+          specs = [("consumer", [], [("1.0", body)])]
+          (extra, raw) = toolchainFixture specs
+      result <- runToolchainPlan False [("ghc", Just "9.8.1")] specs >>= runExtensionCheck extra raw
+      assertWorking result [("ghc", "9.8.1")]
+      let output = show $ Plan.prettyPlanResult result
+      output `shouldContain` "consumer 1.0 uses MultilineStrings"
+      output `shouldContain` "requires GHC >=9.12.1, target 9.8.1"
+      output `shouldNotContain` "ExtendedLiterals"
+      output `shouldNotContain` "OrPatterns"
+
     it "parses upstream snapshots and excludes Windows-only libraries" $ do
       let metadata = B8.pack $ unlines
             [ "ghc-9.6.7:", "  ghc: 9.6.7", "  base: '2.0'", "  ghc-prim: '1.0'",
@@ -1604,6 +1640,21 @@ runRevisionPlan solve targets latest original = do
   let (extra, raw) = fixture latest
       (_, revision0) = fixture original
   requireResult =<< runDBWithRevisions (Just revision0) Map.empty solve targets extra raw
+
+runExtensionCheck :: ExtraDB -> RawHackage.HackageDB -> Plan.PlanResult -> IO Plan.PlanResult
+runExtensionCheck extra raw planned = do
+  result <-
+    runM
+      . runError @MyException
+      . evalState (Map.empty :: Map.Map PackageName [VersionRange])
+      . ignoreTrace
+      . runReader (Map.empty :: FlagAssignments)
+      . runReader (version "9.6.6")
+      . runReader raw
+      . runReader (Hackage.parseDB raw)
+      . runReader extra
+      $ Plan.checkPlanExtensions Map.empty planned
+  requireResult $ Right <$> result
 
 runPlanDiffs :: FlagAssignments -> ExtraDB -> RawHackage.HackageDB -> Plan.PlanResult -> IO Plan.PlanResult
 runPlanDiffs flags extra original planned = do

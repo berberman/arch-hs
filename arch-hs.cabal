@@ -104,6 +104,7 @@ library
     Distribution.ArchHs.Core
     Distribution.ArchHs.DepCheck
     Distribution.ArchHs.Exception
+    Distribution.ArchHs.Extensions
     Distribution.ArchHs.ExtraDB
     Distribution.ArchHs.FilesDB
     Distribution.ArchHs.GitSource

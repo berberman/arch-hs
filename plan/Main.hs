@@ -9,7 +9,7 @@ import Control.Monad (unless)
 import qualified Data.Map.Strict as Map
 import Distribution.ArchHs.Core (subsumeGHCVersion)
 import Distribution.ArchHs.Exception
-import Distribution.ArchHs.GitSource (mergeGitSourceDB, missingPackageNames)
+import Distribution.ArchHs.GitSource (mergeGitSourceDB, missingPackageNames, sourceLocations)
 import Distribution.ArchHs.Internal.Prelude
 import Distribution.ArchHs.Name (isGHCLibs, isHaskellPackage, toHackageName)
 import Distribution.ArchHs.Options
@@ -68,7 +68,8 @@ main = Exception.handle @Exception.IOException (\err -> printError (viaShow err)
       $ do
         planned <- planUpdates releases optSolve optTargets
         tracePlan "Comparing Cabal revisions for the selected plan..."
-        revised <- traverse (comparePlanRevisions original) planned
+        checked <- traverse (checkPlanExtensions $ sourceLocations source raw0) planned
+        revised <- traverse (comparePlanRevisions original) checked
         if optDiff
           then do
             tracePlan "Comparing installed and planned Cabal files..."
