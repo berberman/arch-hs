@@ -1382,14 +1382,17 @@ prettyPlanResult result@PlanResult {..} =
       <> [line <> vsep planSearchNotes | not $ null planSearchNotes]
       <> [line <> vsep planRevisionNotes | not $ null planRevisionNotes]
       <> [line <> "Package diffs (revision 0):" <> line <> vsep (punctuate line planDiffNotes) | not $ null planDiffNotes]
-      <> [ line <> "Rebuild command:" <> line
+      <> [ line <> "Rebuild commands:" <> line
+             <> vsep ["bumppkg" <+> base <+> viaPretty version <+> "0" | (base, version) <- rebuildPackages] <> line
              <> ("dorebuild" <+> squotes ("rebuild with" <+> pretty (intercalate ", " updates))
-               <+> ("`genrebuild -H"
-                 <+> hsep [if name == "ghc" then "ghc" else pretty $ unArchLinuxName $ toArchLinuxName name | name <- Map.keys planVersions]
-                 <> "`"))
+               <+> ("`genrebuild -H" <+> hsep (fst <$> rebuildPackages) <> "`"))
            | not $ null updates
          ]
   where
+    rebuildPackages = [(pkgbase name, version) | (name, version) <- Map.toList planVersions]
+    pkgbase name
+      | name == "ghc" = "ghc"
+      | otherwise = pretty $ unArchLinuxName $ toArchLinuxName name
     updates =
       [ unPackageName name <> " " <> prettyShow version
         | (name, version) <- Map.toList planVersions,

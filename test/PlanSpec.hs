@@ -136,30 +136,43 @@ spec = describe "coordinated update planner" $ do
         Success (Right _) -> expectationFailure "expected malformed arguments to fail"
         _ -> pure ()
 
-  describe "rebuild command" $ do
-    it "combines the commit message and Arch package bases in a copyable full rebuild command" $ do
-      result <- runPlan False [("zeta", Just "2.0"), ("Alpha", Just "2.0")]
-        [("zeta", [], [("2.0", [])]), ("Alpha", [], [("2.0", [])])]
+  describe "rebuild commands" $ do
+    it "bumps each Arch package base to its planned version before dorebuild" $ do
+      result <- runPlan False [("zeta", Just "3.1"), ("Alpha", Just "2.0")]
+        [("zeta", [], [("3.1", [])]), ("Alpha", [], [("2.0", [])])]
       let output = show $ Plan.prettyPlanResult result
-      output `shouldContain` "Rebuild command:\ndorebuild 'rebuild with Alpha 2.0, zeta 2.0' `genrebuild -H haskell-alpha haskell-zeta`"
       output `shouldNotContain` "Commit message:"
-      last (lines output) `shouldBe` "dorebuild 'rebuild with Alpha 2.0, zeta 2.0' `genrebuild -H haskell-alpha haskell-zeta`"
+      lines output `shouldEndWith`
+        [ "Rebuild commands:",
+          "bumppkg haskell-alpha 2.0 0",
+          "bumppkg haskell-zeta 3.1 0",
+          "dorebuild 'rebuild with Alpha 2.0, zeta 3.1' `genrebuild -H haskell-alpha haskell-zeta`"
+        ]
 
     it "maps Hackage package names to their Arch package bases" $ do
       result <- runPlan False [("stack", Just "2.0"), ("elm", Just "2.0")]
         [("stack", [], [("2.0", [])]), ("elm", [], [("2.0", [])])]
-      last (lines $ show $ Plan.prettyPlanResult result) `shouldBe` "dorebuild 'rebuild with elm 2.0, stack 2.0' `genrebuild -H elm-compiler stack`"
+      lines (show $ Plan.prettyPlanResult result) `shouldEndWith`
+        [ "bumppkg elm-compiler 2.0 0",
+          "bumppkg stack 2.0 0",
+          "dorebuild 'rebuild with elm 2.0, stack 2.0' `genrebuild -H elm-compiler stack`"
+        ]
 
     it "includes requested packages whose versions are unchanged" $ do
       result <- runPlan False [("alpha", Just "2.0"), ("bravo", Just "1.0")]
         [("alpha", [], [("2.0", [])]), ("bravo", [], [])]
-      last (lines $ show $ Plan.prettyPlanResult result) `shouldBe` "dorebuild 'rebuild with alpha 2.0' `genrebuild -H haskell-alpha haskell-bravo`"
+      lines (show $ Plan.prettyPlanResult result) `shouldEndWith`
+        [ "bumppkg haskell-alpha 2.0 0",
+          "bumppkg haskell-bravo 1.0 0",
+          "dorebuild 'rebuild with alpha 2.0' `genrebuild -H haskell-alpha haskell-bravo`"
+        ]
 
-    it "omits the command when no versions change" $ do
+    it "omits the commands when no versions change" $ do
       result <- runPlan False [("alpha", Just "1.0")] [("alpha", [], [])]
       let output = show $ Plan.prettyPlanResult result
       output `shouldNotContain` "Commit message:"
-      output `shouldNotContain` "Rebuild command:"
+      output `shouldNotContain` "Rebuild commands:"
+      output `shouldNotContain` "bumppkg"
       output `shouldNotContain` "dorebuild"
       output `shouldNotContain` "genrebuild"
 
@@ -323,7 +336,7 @@ spec = describe "coordinated update planner" $ do
       output `shouldContain` "latest revision: <3 (ok)"
       output `shouldContain` "revision 0: <2"
       output `shouldContain` "dep: alpha requires bravo <2"
-      output `shouldContain` "Rebuild command:\ndorebuild 'rebuild with alpha 2.0, bravo 2.0' `genrebuild -H haskell-alpha haskell-bravo`"
+      output `shouldContain` "Rebuild commands:\nbumppkg haskell-alpha 2.0 0\nbumppkg haskell-bravo 2.0 0"
       last (lines output) `shouldBe` "dorebuild 'rebuild with alpha 2.0, bravo 2.0' `genrebuild -H haskell-alpha haskell-bravo`"
 
     it "keeps latest candidate failures blocking even when revision 0 accepts the set" $ do
@@ -742,6 +755,7 @@ spec = describe "coordinated update planner" $ do
     assertWorking result [("alpha", "2.0"), ("bravo", "2.0")]
     Plan.planRequested result `shouldBe` Map.keysSet (Map.singleton (name "alpha") ())
     show (Plan.prettyPlanResult result) `shouldContain` "bravo 1.0 -> 2.0 (added by solver)"
+    show (Plan.prettyPlanResult result) `shouldContain` "bumppkg haskell-bravo 2.0 0"
     last (lines $ show $ Plan.prettyPlanResult result) `shouldBe` "dorebuild 'rebuild with alpha 2.0, bravo 2.0' `genrebuild -H haskell-alpha haskell-bravo`"
 
   it "automatically updates a blocking reverse dependency" $ do
@@ -1223,7 +1237,11 @@ spec = describe "coordinated update planner" $ do
       output `shouldContain` "base 1.0 -> 2.0"
       output `shouldNotContain` "ghc-prim 1.0 -> 1.0"
       output `shouldNotContain` "template-haskell 1.0 -> 1.0"
-      last (lines output) `shouldBe` "dorebuild 'rebuild with ghc 9.6.7' `genrebuild -H ghc`"
+      lines output `shouldEndWith`
+        [ "Rebuild commands:",
+          "bumppkg ghc 9.6.7 0",
+          "dorebuild 'rebuild with ghc 9.6.7' `genrebuild -H ghc`"
+        ]
       output `shouldNotContain` "--ignore"
 
     it "hides the bundled summary when all library versions are unchanged" $ do
@@ -1644,11 +1662,13 @@ assertBlocked result message = do
   Plan.planIsReady result `shouldBe` False
   show (Plan.prettyPlanResult result) `shouldContain` "Blocked update set"
   show (Plan.prettyPlanResult result) `shouldContain` message
-  show (Plan.prettyPlanResult result) `shouldContain` "Rebuild command:\ndorebuild 'rebuild with "
+  show (Plan.prettyPlanResult result) `shouldContain` "Rebuild commands:\nbumppkg "
+  last (lines $ show $ Plan.prettyPlanResult result) `shouldContain` "dorebuild 'rebuild with "
 
 assertUnchecked :: Plan.PlanResult -> String -> Expectation
 assertUnchecked result message = do
   Plan.planIsReady result `shouldBe` True
   show (Plan.prettyPlanResult result) `shouldContain` "Update plan ready (with unchecked packages)"
   show (Plan.prettyPlanResult result) `shouldContain` message
-  show (Plan.prettyPlanResult result) `shouldContain` "Rebuild command:\ndorebuild 'rebuild with "
+  show (Plan.prettyPlanResult result) `shouldContain` "Rebuild commands:\nbumppkg "
+  last (lines $ show $ Plan.prettyPlanResult result) `shouldContain` "dorebuild 'rebuild with "

@@ -3,6 +3,10 @@
 `arch-hs` uses [PVP Versioning][1].
 The changelog is available [on GitHub][2].
 
+## Unreleased
+
+- Print `bumppkg <pkgbase> <newversion> 0` for each planned Arch package base before `dorebuild` in `arch-hs-plan`
+
 ## 0.16.4
 
 - Recognize `oama` and `hedgewars` as Haskell packages and map `hedgewars` to `hedgewars-server`

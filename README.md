@@ -557,7 +557,7 @@ For `ghc`, an omitted version selects the next stable upstream release after the
 
 GHC plans fetch [Stackage's upstream GHC bundled-library snapshots](https://github.com/commercialhaskell/stackage-content/blob/master/stack/global-hints.yaml); no built Arch GHC package is needed. Each candidate compiler fixes its entire Unix library bundle, including newly bundled and removed libraries. Missing or invalid compiler metadata is an error rather than a reason to guess library versions. Bundled libraries cannot be requested or upgraded independently. The snapshots do not specify versions of compiler-provided executables such as `hsc2hs`; dependencies on these tools are explicitly reported as unchecked, rather than assuming the tools were removed or retaining their old versions.
 
-The planner rechecks every repository Haskell package with the proposed compiler and bundled versions, including `impl(ghc ...)` conditionals. Existing-failure comparisons still use the repository compiler and dependency versions, so newly activated incompatibilities block the plan. With `--solve`, blocking packages can be updated automatically. Only changed bundled versions, including added or removed libraries, are shown separately; unchanged versions and empty bundled summaries are hidden. Bundled libraries do not become individual package updates in the commit message or rebuild command.
+The planner rechecks every repository Haskell package with the proposed compiler and bundled versions, including `impl(ghc ...)` conditionals. Existing-failure comparisons still use the repository compiler and dependency versions, so newly activated incompatibilities block the plan. With `--solve`, blocking packages can be updated automatically. Only changed bundled versions, including added or removed libraries, are shown separately; unchanged versions and empty bundled summaries are hidden. Bundled libraries do not become individual package updates in the commit message or rebuild commands.
 
 Add `--solve` to search for a compatible combination:
 
@@ -572,13 +572,15 @@ The solver minimizes the **total number of release steps beyond the starting set
 
 The output lists installed and proposed versions, marking automatically included packages with `(added by solver)`. It also shows the number of candidate sets checked and any blocking dependency or reverse dependency ranges. If no working set can be found, it reports the remaining conflicts and exits unsuccessfully.
 
-Plans with version changes also print a copyable full rebuild command, combining a `rebuild with ...` commit message listing all updated packages and versions (including packages added by the solver) with `genrebuild -H` using the corresponding Arch package bases of all packages in the plan and respecting package name presets:
+Plans with version changes print a `bumppkg <pkgbase> <newversion> 0` command for each Arch package base before `dorebuild`. Both `bumppkg` and `genrebuild -H` use the same package name presets and include solver additions and unchanged targets. The `rebuild with ...` commit message lists only packages whose versions change.
 
 ```sh
+bumppkg haskell-dbus 1.3.4 0
+bumppkg haskell-network 3.2.0.0 0
 dorebuild 'rebuild with dbus 1.3.4, network 3.2.0.0' `genrebuild -H haskell-dbus haskell-network`
 ```
 
-Blocked plans include the command too, so their updates can be tried manually. Plans with no version changes omit it.
+Blocked plans include the commands too, so their updates can be tried manually. Plans with no version changes omit them.
 
 Add `--diff` to include an `arch-hs-diff` report for each package in the selected plan, including packages added by `--solve`:
 
