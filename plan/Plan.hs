@@ -16,7 +16,7 @@ import Data.Maybe (catMaybes, fromMaybe, isJust)
 import Data.Ord (Down (..))
 import qualified Data.Set as Set
 import Diff (cabalDiffWith)
-import Distribution.ArchHs.DepCheck (DirectDependencies (..), VersionedList, directDependencyComponents)
+import Distribution.ArchHs.DepCheck (DirectDependencies (..), VersionedList, directDependencyComponents, existingRangeFailure)
 import Distribution.ArchHs.Exception
 import Distribution.ArchHs.ExtraDB (versionInExtra)
 import Distribution.ArchHs.Hackage
@@ -1175,10 +1175,7 @@ requiredDependencies existing parts =
 
 existingDependencyFailure :: ExistingDependencies -> DepSrc -> PackageName -> VersionRange -> Bool
 existingDependencyFailure existing src dependency range = case Map.lookup (src, dependency) existing of
-  Just (baseline, Just installed) ->
-    not (withinRange installed baseline)
-      || not (null $ asVersionIntervals range)
-        && null (asVersionIntervals $ intersectVersionRanges range $ orLaterVersion installed)
+  Just (baseline, Just installed) -> existingRangeFailure installed baseline range
   Just (_, Nothing) -> True
   Nothing -> False
 

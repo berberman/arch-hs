@@ -5,6 +5,8 @@ The changelog is available [on GitHub][2].
 
 ## Unreleased
 
+- Align `arch-hs-sync check --depcheck` with `arch-hs-plan` by reporting upper bounds already exceeded by existing dependencies as `dep-old` warnings
+
 - Print `bumppkg <pkgbase> <newversion> 0` for each planned Arch package base before `dorebuild` in `arch-hs-plan`
 
 ## 0.16.4

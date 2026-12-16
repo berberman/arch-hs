@@ -11,6 +11,7 @@ module Distribution.ArchHs.DepCheck
     dependencyFailuresWithBuildProvenance,
     directDependencyComponents,
     directDependencies,
+    existingRangeFailure,
     inRange,
   )
 where
@@ -21,6 +22,7 @@ import Distribution.ArchHs.ExtraDB (versionInExtra)
 import Distribution.ArchHs.Internal.Prelude
 import Distribution.ArchHs.Types
 import Distribution.ArchHs.Utils
+import Distribution.Version (asVersionIntervals)
 
 type VersionedList = [(PackageName, VersionRange)]
 
@@ -33,6 +35,14 @@ data DirectDependencies = DirectDependencies
 data DependencyFailure
   = MissingDependency PackageName VersionRange
   | DependencyOutOfRange PackageName VersionRange Version
+
+-- An existing dependency can already be newer than every version allowed by
+-- the candidate, even if the installed package had no upper bound.
+existingRangeFailure :: Version -> VersionRange -> VersionRange -> Bool
+existingRangeFailure installed baseline candidate =
+  not (withinRange installed baseline)
+    || not (null $ asVersionIntervals candidate)
+      && null (asVersionIntervals $ intersectVersionRanges candidate $ orLaterVersion installed)
 
 dependencyFailures ::
   Members [KnownGHCVersion, ExtraEnv, FlagAssignmentsEnv, WithMyErr, Trace, DependencyRecord] r =>

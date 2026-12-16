@@ -621,7 +621,10 @@ main = hspec $ do
     forM_
       [ ("warns about unchanged upper bounds", ["ansi-wl-pprint ^>=1.0.2"], ["ansi-wl-pprint ^>=1.0.2"], "existing: dep-old=1"),
         ("warns about changed bounds that remain unmet", ["ansi-wl-pprint <1"], ["ansi-wl-pprint <1.1"], "existing: dep-old=1"),
-        ("blocks newly unmet bounds", ["ansi-wl-pprint ^>=1.1.1"], ["ansi-wl-pprint ^>=1.0.2"], "blocked: dep=1"),
+        ("warns about tightened upper bounds already exceeded in extra", ["ansi-wl-pprint ^>=1.1.1"], ["ansi-wl-pprint ^>=1.0.2"], "existing: dep-old=1"),
+        ("blocks newly unmet lower bounds", ["ansi-wl-pprint >=1"], ["ansi-wl-pprint >=2"], "blocked: dep=1"),
+        ("blocks exclusions that allow newer versions", ["ansi-wl-pprint >=1"], ["ansi-wl-pprint <1 || >=2"], "blocked: dep=1"),
+        ("blocks empty candidate ranges", ["ansi-wl-pprint >=1"], ["ansi-wl-pprint >=2 && <1"], "blocked: dep=1"),
         ("blocks newly added dependencies", [], ["ansi-wl-pprint ^>=1.0.2"], "blocked: dep=1"),
         ("drops failures repaired by the candidate", ["ansi-wl-pprint ^>=1.0.2"], ["ansi-wl-pprint ^>=1.0.2 || ^>=1.1.1"], "ok"),
         ("drops removed dependencies", ["ansi-wl-pprint ^>=1.0.2"], [], "ok")
@@ -638,6 +641,18 @@ main = hspec $ do
               output `shouldContain` "dep-old: ansi-wl-pprint requires"
               output `shouldNotContain` "dep: ansi-wl-pprint"
             else output `shouldNotContain` "dep-old:"
+
+    it "warns about pantry's revised static-bytes bound alongside the missing persistent-template" $ do
+      let (hackage, raw, baseExtra, name) = syncDepCheckDBsWithVersions
+            [ ("1.0", ["static-bytes >=0.1.1", "persistent-template"]),
+              ("2.0", ["static-bytes >=0.1.1 && <0.2", "persistent-template"])
+            ] []
+          dependency = toArchLinuxName $ mkPackageName "static-bytes"
+          desc = (baseExtra Map.! toArchLinuxName name) {_name = dependency, _version = "0.2.0", _rawVersion = "0.2.0-1"}
+      output <- runSyncDepCheckDBs True (hackage, raw, Map.insert dependency desc baseExtra, name)
+      output `shouldContain` "2.0 (existing: dep-old=2)"
+      output `shouldContain` "dep-old: static-bytes requires >=0.1.1 && <0.2, [extra] has 0.2.0"
+      output `shouldContain` "dep-old: persistent-template requires >=0, [extra] missing"
 
     it "warns about missing dependencies already required by the installed version" $ do
       output <- runSyncDepCheckDBs False $

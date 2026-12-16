@@ -635,7 +635,9 @@ haskell-aeson in [extra] has version 2.2.3.0, but linked aeson in Hackage has ne
 
 `rdep` counts ranges that accept the current [extra] version but reject the candidate. `rdep-old` counts ranges that reject both versions. Each failing range is counted separately, including different dependency sources of the same reverse dependency. Ranges satisfied by the candidate are not counted, even if they reject the current version.
 
-`dep` counts newly unmet direct dependency ranges. `dep-old` counts failing ranges for dependencies whose requirements are already unmet for the installed package, comparing runtime dependencies separately from build and test dependencies. Each candidate is compared with the installed version's latest Cabal revision, even if that version is deprecated. Dependencies removed or satisfied by the candidate are not counted. If the installed version's metadata cannot be read or checked, direct dependency failures remain blocking rather than being assumed existing.
+`dep` counts newly unmet direct dependency ranges. `dep-old` counts failures already present in the installed package. Like `arch-hs-plan`, sync also counts a candidate's upper bound as `dep-old` when [extra] already exceeds it and the installed package uses that dependency in the same category (runtime or build/test). Unmet requirements on new dependencies and newly unmet lower bounds still block the update.
+
+Each candidate is compared with the installed version's latest Cabal revision, even if that version is deprecated. Dependencies removed or satisfied by the candidate are not counted. If the installed version's metadata cannot be read or checked, direct dependency failures remain blocking.
 
 Candidates with only existing direct or reverse dependency failures are shown in yellow as `existing: dep-old=N, rdep-old=M`, omitting zero counts. Candidates with newly unmet direct or reverse dependency ranges are shown in red as `blocked`, with existing failures counted separately when present. Existing failure warnings do not establish build compatibility.
 

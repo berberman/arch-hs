@@ -127,8 +127,10 @@ checkNewerVersions False _ _ hackageVersions =
   pure ((\hackageVersion -> NewerVersion hackageVersion Nothing) <$> hackageVersions, [])
 checkNewerVersions True hackageName archVersion hackageVersions = do
   (reverseDeps, skipped) <- reverseDependencyRangesWithSkips hackageName
-  currentFailures <- try @MyException $ getCabalIncludingDeprecated hackageName archVersion >>= dependencyFailuresWithBuildProvenance
-  let (currentDepends, currentMakeDepends) = either (const ([], [])) id currentFailures
+  current <- tryMaybe $ getCabalIncludingDeprecated hackageName archVersion >>= directDependencyComponents
+  let installedRanges select = Map.fromListWith intersectVersionRanges $ maybe [] select current
+      currentDepends = installedRanges directDepends
+      currentMakeDepends = installedRanges componentMakeDepends
   newerVersions <-
     forM hackageVersions $ \hackageVersion -> do
       -- Candidates are already filtered by preferred versions. Parse the raw
@@ -157,15 +159,12 @@ checkNewerVersions True hackageName archVersion hackageVersions = do
               )
   pure (newerVersions, skipped)
 
-classifyDependencyFailures :: [DependencyFailure] -> [DependencyFailure] -> ([DependencyFailure], [DependencyFailure])
-classifyDependencyFailures current = partition ((`Set.notMember` existing) . dependencyFailureName)
+classifyDependencyFailures :: Map.Map PackageName VersionRange -> [DependencyFailure] -> ([DependencyFailure], [DependencyFailure])
+classifyDependencyFailures current = partition (not . existing)
   where
-    existing = Set.fromList $ dependencyFailureName <$> current
-
-dependencyFailureName :: DependencyFailure -> PackageName
-dependencyFailureName = \case
-  MissingDependency name _ -> name
-  DependencyOutOfRange name _ _ -> name
+    existing (MissingDependency name _) = Map.member name current
+    existing (DependencyOutOfRange name range installed) =
+      maybe False (\baseline -> existingRangeFailure installed baseline range) $ Map.lookup name current
 
 uniqueSkippedReverseDeps :: [SkippedReverseDep] -> [SkippedReverseDep]
 uniqueSkippedReverseDeps =
