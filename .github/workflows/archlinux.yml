@@ -9,7 +9,7 @@ on:
 jobs:
   build:
     runs-on: ubuntu-latest
-    container: archlinux
+    container: ghcr.io/archlinux/archlinux:latest
 
     steps:
     - uses: actions/checkout@v2
