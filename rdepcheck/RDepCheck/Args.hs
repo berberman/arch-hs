@@ -35,7 +35,7 @@ runArgsParser = do
     simpleOptions
       archHsVersion
       "arch-hs-rdepcheck - inspect reverse dependency version ranges"
-      "arch-hs-rdepcheck shows reverse dependencies of one or more Haskell packages in [extra] and the version ranges they require. Each TARGET may be followed by a VERSION to check. It compares the latest cabal revision with revision 0 and shows both when their ranges differ. If VERSION is provided, it counts newly unmet ranges as rdep and already unmet ranges as rdep-old. The combined counts and exit status use the latest revision, with failure only for newly unmet ranges."
+      "arch-hs-rdepcheck shows reverse dependencies of one or more Haskell packages in [extra] and the version ranges they require. Each TARGET may be followed by a VERSION to check. It compares the latest cabal revision with revision 0 and shows both when their ranges differ. If the installed dependent already fails any requirement on a target, all failing ranges for that pair count as rdep-old. Otherwise they count as rdep. The combined counts and exit status use the latest revision, with failure only for new incompatibilities."
       cmdOptions
       empty
   either die pure x

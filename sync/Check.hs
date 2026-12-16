@@ -140,10 +140,9 @@ checkNewerVersions False _ _ hackageVersions =
   pure ((\hackageVersion -> NewerVersion hackageVersion Nothing) <$> hackageVersions, [])
 checkNewerVersions True hackageName archVersion hackageVersions = do
   (reverseDeps, skipped) <- reverseDependencyRangesWithSkips hackageName
-  current <- tryMaybe $ getCabalIncludingDeprecated hackageName archVersion >>= directDependencyComponents
-  let installedRanges select = Map.fromListWith intersectVersionRanges $ maybe [] select current
-      currentDepends = installedRanges directDepends
-      currentMakeDepends = installedRanges componentMakeDepends
+  current <- tryMaybe $ getCabalIncludingDeprecated hackageName archVersion >>= dependencyFailures
+  let existing = Set.fromList $ maybe [] (map dependencyFailureName) current
+      (broken, compatible) = partition (reverseDepFails $ Just archVersion) reverseDeps
   newerVersions <-
     forM hackageVersions $ \hackageVersion -> do
       -- Candidates are already filtered by preferred versions. Parse the raw
@@ -152,34 +151,27 @@ checkNewerVersions True hackageName archVersion hackageVersions = do
       case eCabal of
         Left err -> pure $ UncheckedVersion hackageVersion err
         Right cabal -> do
-          (depends, makeDepends) <- dependencyFailuresByCategory cabal
+          failures <- dependencyFailures cabal
           extensions <- extensionRequirements cabal
-          let (newDepends, oldDepends) = classifyDependencyFailures currentDepends depends
-              (newMakeDepends, oldMakeDepends) = classifyDependencyFailures currentMakeDepends makeDepends
-              (newRdepFailures, oldRdepFailures) =
-                partition
-                  (\(ReverseDependencyFailure _ _ range) -> withinRange archVersion range)
-                  (rdepFailureDetails hackageVersion reverseDeps)
+          let (newDepends, oldDepends) = partition ((`Set.notMember` existing) . dependencyFailureName) failures
           pure $
             NewerVersion
               hackageVersion
               ( Just
                   CheckResult
-                    { depFailures = newDepends <> newMakeDepends,
-                      existingDepFailures = oldDepends <> oldMakeDepends,
-                      rdepFailures = newRdepFailures,
-                      existingRdepFailures = oldRdepFailures,
+                    { depFailures = newDepends,
+                      existingDepFailures = oldDepends,
+                      rdepFailures = rdepFailureDetails hackageVersion compatible,
+                      existingRdepFailures = rdepFailureDetails hackageVersion broken,
                       requiredExtensions = extensions
                     }
               )
   pure (newerVersions, skipped)
 
-classifyDependencyFailures :: Map.Map PackageName VersionRange -> [DependencyFailure] -> ([DependencyFailure], [DependencyFailure])
-classifyDependencyFailures current = partition (not . existing)
-  where
-    existing (MissingDependency name _) = Map.member name current
-    existing (DependencyOutOfRange name range installed) =
-      maybe False (\baseline -> existingRangeFailure installed baseline range) $ Map.lookup name current
+dependencyFailureName :: DependencyFailure -> PackageName
+dependencyFailureName = \case
+  MissingDependency name _ -> name
+  DependencyOutOfRange name _ _ -> name
 
 uniqueSkippedReverseDeps :: [SkippedReverseDep] -> [SkippedReverseDep]
 uniqueSkippedReverseDeps =

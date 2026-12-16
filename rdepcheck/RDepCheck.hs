@@ -6,7 +6,6 @@
 module RDepCheck (FailureCounts (..), check, checkTargets, checkReverseDep, checkReverseDepRevisions, printRdepcheckResult) where
 
 import Control.Monad (forM)
-import Data.List (partition)
 import qualified Data.Map.Strict as Map
 import Distribution.ArchHs.Exception
 import Distribution.ArchHs.ExtraDB (versionInExtra)
@@ -52,19 +51,13 @@ checkTargets revision0 targets = do
       case simpleParsec rawVersion of
         Just current -> pure (current, candidate)
         Nothing -> throw $ VersionNoParse rawVersion
-    let oldSources baseline name =
-          if Map.member (toHackageName name) candidates
-            then Just $ case (versions, Map.lookup name baseline) of
-              (Just (current, _), Just (Right dep)) -> fst <$> versionFailures (Just current) (reverseDepRanges dep)
-              _ -> []
-            else Nothing
-        originalResult name = Map.findWithDefault (Left $ PkgNotFound name) name original
+    let resultFor name = Map.findWithDefault (Left $ PkgNotFound name) name
         noRanges (Right dep) = null $ reverseDepRanges dep
         noRanges (Left _) = False
     pure $
       Map.mapWithKey
-        (\name latestResult -> [(target, versions, latestResult, originalResult name, (oldSources installed name, oldSources installedOriginal name))])
-        (Map.filterWithKey (\name result -> not $ Map.member (toHackageName name) candidates && noRanges result && noRanges (originalResult name)) latest)
+        (\name latestResult -> [(target, versions, latestResult, resultFor name original, (resultFor name installed, resultFor name installedOriginal))])
+        (Map.filterWithKey (\name result -> not $ Map.member (toHackageName name) candidates && noRanges result && noRanges (resultFor name original)) latest)
   failures <- forM (Map.toList $ Map.unionsWith (<>) results) $ \(name, deps) -> do
     let checked =
           [ if length targets == 1
@@ -72,8 +65,8 @@ checkTargets revision0 targets = do
               else
                 checkReverseDepRevisionsWithHeader
                   (annCyan $ "Target:" <+> viaPretty target <> maybe mempty ((space <>) . viaPretty . snd) versions)
-                  oldSources versions latest original
-            | (target, versions, latest, original, oldSources) <- deps
+                  baseline versions latest original
+            | (target, versions, latest, original, baseline) <- deps
           ]
         doc =
           if length targets == 1
@@ -108,9 +101,9 @@ indexResults (checked, skipped) =
       <> [(skippedReverseDepName dep, Left $ skippedReverseDepError dep) | dep <- skipped]
 
 checkReverseDep :: Maybe (Version, Version) -> ReverseDep -> (Doc AnsiStyle, FailureCounts)
-checkReverseDep versions ReverseDep {..} =
-  let (docs, counts) = checkRanges versions reverseDepRanges
-   in (vsep $ reverseDepHeader reverseDepName : docs, counts)
+checkReverseDep versions dep =
+  let (docs, counts) = checkRanges (reverseDepFails (fst <$> versions) dep) (snd <$> versions) (reverseDepRanges dep)
+   in (vsep $ reverseDepHeader (reverseDepName dep) : docs, counts)
 
 checkReverseDepRevisions ::
   Maybe (Version, Version) ->
@@ -122,22 +115,19 @@ checkReverseDepRevisions versions name latest original =
   case (latest, original) of
     (Left a, Left b) | show a == show b ->
       (annYellow $ "Skip" <+> pretty (unArchLinuxName name) <> colon <+> viaShow a, FailureCounts 0 0)
-    _ -> checkReverseDepRevisionsWithHeader (reverseDepHeader name) (Nothing, Nothing) versions latest original
+    _ -> checkReverseDepRevisionsWithHeader (reverseDepHeader name) (latest, original) versions latest original
 
 checkReverseDepRevisionsWithHeader ::
   Doc AnsiStyle ->
-  (Maybe [DepSrc], Maybe [DepSrc]) ->
+  (Either MyException ReverseDep, Either MyException ReverseDep) ->
   Maybe (Version, Version) ->
   Either MyException ReverseDep ->
   Either MyException ReverseDep ->
   (Doc AnsiStyle, FailureCounts)
-checkReverseDepRevisionsWithHeader header (latestOld, originalOld) versions latest original
+checkReverseDepRevisionsWithHeader header (installed, installedOriginal) versions latest original
   | sameResult latest original && latestOld == originalOld =
-      case latest of
-        Right dep ->
-          let (docs, counts) = checkRangesWithOldFailures latestOld versions $ reverseDepRanges dep
-           in (vsep $ header : docs, counts)
-        Left err -> (vsep [header, indent 2 $ annYellow $ "unchecked:" <+> viaShow err], FailureCounts 0 0)
+      let (docs, counts) = resultDetails latestOld latest
+       in (vsep $ header : docs, counts)
   | otherwise =
       ( vsep $
           header
@@ -146,17 +136,21 @@ checkReverseDepRevisionsWithHeader header (latestOld, originalOld) versions late
         snd $ resultDetails latestOld latest
       )
   where
+    installedFailure = either (const False) (reverseDepFails $ fst <$> versions)
+    latestOld = installedFailure installed
+    originalOld = installedFailure installedOriginal
+
     sameResult (Right a) (Right b) =
       [(src, asVersionIntervals range) | (src, range) <- reverseDepRanges a]
         == [(src, asVersionIntervals range) | (src, range) <- reverseDepRanges b]
     sameResult (Left a) (Left b) = show a == show b
     sameResult _ _ = False
 
-    resultDetails oldSources (Right dep) = checkRangesWithOldFailures oldSources versions $ reverseDepRanges dep
+    resultDetails baseline (Right dep) = checkRanges baseline (snd <$> versions) $ reverseDepRanges dep
     resultDetails _ (Left err) = ([indent 2 $ annYellow $ "unchecked:" <+> viaShow err], FailureCounts 0 0)
 
-    revisionDocs style label oldSources result =
-      let (docs, counts) = resultDetails oldSources result
+    revisionDocs style label baseline result =
+      let (docs, counts) = resultDetails baseline result
           status = case (versions, result) of
             (Just _, Right _) -> space <> parens (prettyFailureCounts counts)
             _ -> mempty
@@ -165,27 +159,20 @@ checkReverseDepRevisionsWithHeader header (latestOld, originalOld) versions late
 reverseDepHeader :: ArchLinuxName -> Doc AnsiStyle
 reverseDepHeader name = annMagneta $ "Reverse dependency" <> colon <+> annBold (pretty $ unArchLinuxName name)
 
-checkRanges :: Maybe (Version, Version) -> [(DepSrc, VersionRange)] -> ([Doc AnsiStyle], FailureCounts)
-checkRanges = checkRangesWithOldFailures Nothing
-
--- A coordinated upgrade compares failures with the installed dependent's ranges.
-checkRangesWithOldFailures :: Maybe [DepSrc] -> Maybe (Version, Version) -> [(DepSrc, VersionRange)] -> ([Doc AnsiStyle], FailureCounts)
-checkRangesWithOldFailures oldSources versions ranges =
-  ( rangeDocs oldSources versions ranges <> errors,
-    FailureCounts (length newRanges) (length oldRanges)
-  )
+checkRanges :: Bool -> Maybe Version -> [(DepSrc, VersionRange)] -> ([Doc AnsiStyle], FailureCounts)
+checkRanges existing candidate ranges = (rangeDocs <> errors, counts)
   where
-    (newRanges, oldRanges) =
-      case versions of
-        Nothing -> ([], [])
-        Just (current, candidate) ->
-          partition (\(src, range) -> maybe (withinRange current range) (notElem src) oldSources) $ versionFailures (Just candidate) ranges
-    errors =
-      case versions of
-        Nothing -> []
-        Just (_, candidate) ->
-          versionErrors annRed "rdep:" candidate newRanges
-            <> versionErrors annYellow "rdep-old:" candidate oldRanges
+    failures = versionFailures candidate ranges
+    (style, label, counts)
+      | existing = (annYellow, "rdep-old:", FailureCounts 0 (length failures))
+      | otherwise = (annRed, "rdep:", FailureCounts (length failures) 0)
+    rangeDocs = [indent 2 $ pretty src <> colon <+> rangeColor range (viaPretty range) | (src, range) <- ranges]
+    rangeColor range =
+      case candidate of
+        Nothing -> annBlue
+        Just version | withinRange version range -> annGreen
+        Just _ -> style
+    errors = maybe [] (\version -> versionErrors style label version failures) candidate
 
 printRdepcheckResult :: IO (Either MyException FailureCounts) -> IO ()
 printRdepcheckResult io = do
@@ -207,20 +194,6 @@ prettyFailureCounts FailureCounts {..} =
   (if newFailures == 0 then annGreen else annRed) ("rdep=" <> pretty newFailures)
     <> comma
       <+> (if oldFailures == 0 then annGreen else annYellow) ("rdep-old=" <> pretty oldFailures)
-
-rangeDocs :: Maybe [DepSrc] -> Maybe (Version, Version) -> [(DepSrc, VersionRange)] -> [Doc AnsiStyle]
-rangeDocs oldSources versions result =
-  [ indent 2 $ pretty s <> colon <+> rangeColor s r (viaPretty r)
-    | (s, r) <- result
-  ]
-  where
-    rangeColor src range =
-      case versions of
-        Nothing -> annBlue
-        Just (current, candidate)
-          | withinRange candidate range -> annGreen
-          | maybe (withinRange current range) (notElem src) oldSources -> annRed
-          | otherwise -> annYellow
 
 versionErrors :: (Doc AnsiStyle -> Doc AnsiStyle) -> Doc AnsiStyle -> Version -> [(DepSrc, VersionRange)] -> [Doc AnsiStyle]
 versionErrors style label version result =

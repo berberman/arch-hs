@@ -514,9 +514,9 @@ Reverse dependency: agda
 ...
 ```
 
-For each reverse dependency's version in [extra], the command reads both the latest `.cabal` revision and revision 0 from the local Hackage index. When their dependency ranges differ, both are shown under `latest revision` and `revision 0`. Equivalent ranges are shown only once. This also works without a candidate version.
+The command uses [extra] to find reverse dependencies, then checks all their Cabal components for requirements on the target. For each installed version it reads both the latest `.cabal` revision and revision 0 from the local Hackage index. When their dependency ranges differ, both are shown under `latest revision` and `revision 0`. Equivalent ranges are shown only once. This also works without a candidate version.
 
-Pass an optional version to check whether that version satisfies every listed range. Ranges that accept the current [extra] version but reject the candidate are marked in red as `rdep`. Ranges that reject both versions are marked in yellow as `rdep-old`. Both are counted separately, and the command exits with a non-zero status only for newly unmet ranges (or runtime errors):
+Pass an optional version to check whether that version satisfies every listed range. Each dependent package is checked separately for each target. If all its requirements on the target were satisfied in [extra], failing candidate ranges are shown in red as `rdep`. If any requirement already failed, all failing candidate ranges for that pair are shown in yellow as `rdep-old`. The command counts each failing range and exits with a non-zero status only for new failures or runtime errors.
 
 ```
 $ arch-hs-rdepcheck aeson 3.0
@@ -542,7 +542,7 @@ $ arch-hs-rdepcheck aeson 3.0 text
 
 Results are combined by reverse dependency: each dependent package appears once, with the ranges and revision comparisons labeled by target. The final counts combine all targets, and newly unmet ranges for any target cause a non-zero exit status.
 
-Candidate versions form one upgrade set. When a target depends on another target, its candidate version's Cabal metadata supplies the ranges, including newly added dependencies. Targets without a candidate version and other reverse dependencies keep their [extra] versions. Existing failures are identified using the installed dependent's ranges; revision comparisons use the corresponding revisions of the candidate and installed versions.
+Candidate versions form one upgrade set. When both a dependent and its dependency are upgraded, the dependent's candidate Cabal metadata supplies the ranges, including newly added dependencies. The comparison still uses the installed pair to identify existing failures, even if a requirement moved between components. Revision comparisons use the corresponding revisions of the candidate and installed versions.
 
 When revisions differ, each revision's counts accompany its ranges:
 
@@ -616,9 +616,9 @@ Each report compares the installed and planned versions' revision 0 Cabal files 
 
 The planner compares the latest Cabal revision with revision 0 for the chosen packages and their reverse dependencies, showing only dependencies whose check outcomes change. Range-only differences are hidden when both revisions pass, block, warn, or remain unchecked; adding or removing an already-satisfied dependency is also hidden. Changes between those outcomes, including whether a revision can be checked, remain visible. Version selection and the final status use the latest revision; revision 0 is shown for comparison.
 
-Existing repository incompatibilities are yellow `dep-old` or `rdep-old` warnings and do not block a plan. Missing metadata for existing reverse dependencies is reported as an unchecked warning. Newly introduced incompatibilities and missing or unparseable candidate metadata still block the plan.
+Existing repository incompatibilities are yellow `dep-old` or `rdep-old` warnings and do not block a plan. For each reverse dependency, an existing failure on a target makes all failing ranges on that target warnings. Missing metadata for existing reverse dependencies is reported as an unchecked warning. Newly introduced incompatibilities and missing or unparseable candidate metadata still block the plan.
 
-For dependencies already used by the installed package in the same dependency category, candidate upper bounds already exceeded by the repository version are also warnings, even if the installed package's metadata omitted those bounds. This keeps incremental releases available instead of skipping ahead solely to accommodate an already newer dependency. New dependencies, newly unmet lower bounds, and dependency updates that newly cross an upper bound still block the plan. Warnings do not establish build compatibility.
+The planner checks the installed package against repository versions and the candidate against the proposed update set. A failed direct dependency check counts as `dep-old` only if the installed package already had an unmet requirement on the same dependency. For example, a failing test dependency that becomes a runtime dependency remains a warning. A new failure blocks the plan, including one introduced by an upper bound in a Hackage revision. Warnings do not establish build compatibility.
 
 The planner reads the latest revisions from the local Hackage index and accepts the usual `--extra` and `--hackage` paths. It does not build or install packages, validate non-Haskell system dependencies or ABI compatibility, or determine a build order. GHC and its bundled libraries remain fixed unless `ghc` is explicitly requested. Only GHC plans fetch upstream metadata; ordinary package plans remain local. A GHC plan checks ecosystem metadata compatibility, not compiler bootstrap requirements or Arch-specific changes to the upstream bundle. Refresh the local databases before planning against newer repository or Hackage metadata.
 
@@ -657,9 +657,9 @@ $ arch-hs-sync check --depcheck
 haskell-aeson in [extra] has version 2.2.3.0, but linked aeson in Hackage has newer versions 2.2.3.1 (existing: rdep-old=2), 2.2.3.2 (blocked: dep=1, rdep=1, rdep-old=2)
 ```
 
-`rdep` counts ranges that accept the current [extra] version but reject the candidate. `rdep-old` counts ranges that reject both versions. Each failing range is counted separately, including different dependency sources of the same reverse dependency. Ranges satisfied by the candidate are not counted, even if they reject the current version.
+`rdep` counts failing ranges of reverse dependencies whose requirements on the current [extra] version were all satisfied. If a reverse dependency already had any unmet requirement on this package, each of its failing candidate ranges counts as `rdep-old`. Ranges satisfied by the candidate are omitted.
 
-`dep` counts newly unmet direct dependency ranges. `dep-old` counts failures already present in the installed package. Like `arch-hs-plan`, sync also counts a candidate's upper bound as `dep-old` when [extra] already exceeds it and the installed package uses that dependency in the same category (runtime or build/test). Unmet requirements on new dependencies and newly unmet lower bounds still block the update.
+`dep` counts newly unmet direct dependency ranges, including new or tightened upper bounds. If the installed package already had an unmet requirement on the same dependency, each failing candidate range counts as `dep-old`. The comparison uses the dependency's package name across runtime, setup, build and test requirements.
 
 Each candidate is compared with the installed version's latest Cabal revision, even if that version is deprecated. Dependencies removed or satisfied by the candidate are not counted. If the installed version's metadata cannot be read or checked, direct dependency failures remain blocking.
 

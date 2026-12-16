@@ -195,6 +195,23 @@ main = hspec $ do
               Right counts -> counts `shouldBe` installedFailures
               Left err -> expectationFailure $ show err
 
+    it "keeps a setup failure as a warning when a coordinated upgrade moves it to runtime" $ do
+      let (_, raw, extra, target) = syncDepCheckDBs [] [("shared", [Make], "<1")]
+          shared = mkPackageName "shared"
+          candidate = B8.pack $ unlines
+            ["cabal-version: 2.2", "name: shared", "version: 2.0", "library", "  build-depends: Diff <2"]
+          versions = Map.adjust
+            (\package -> package {RawHackage.versions = Map.insert (parseVersion "2.0")
+              (RawHackage.VersionData candidate B8.empty) (RawHackage.versions package)})
+            shared raw
+          targets = [(target, Just $ parseVersion "2.0"), (shared, Just $ parseVersion "2.0")]
+      (result, output) <- captureStdout $ runRdepTargets extra versions versions targets
+      case result of
+        Right counts -> counts `shouldBe` RDepCheck.FailureCounts 0 1
+        Left err -> expectationFailure $ show err
+      output `shouldContain` "rdep-old:"
+      output `shouldContain` "is outside Depends range (<2)"
+
     it "compares candidate revisions and counts only the latest candidate's failures" $ do
       let (_, _, extra, target) = syncDepCheckDBs [] [("shared", [Run], "<2")]
           shared = mkPackageName "shared"
@@ -622,7 +639,7 @@ main = hspec $ do
     forM_
       [ ("warns about unchanged upper bounds", ["ansi-wl-pprint ^>=1.0.2"], ["ansi-wl-pprint ^>=1.0.2"], "existing: dep-old=1"),
         ("warns about changed bounds that remain unmet", ["ansi-wl-pprint <1"], ["ansi-wl-pprint <1.1"], "existing: dep-old=1"),
-        ("warns about tightened upper bounds already exceeded in extra", ["ansi-wl-pprint ^>=1.1.1"], ["ansi-wl-pprint ^>=1.0.2"], "existing: dep-old=1"),
+        ("blocks tightened caret bounds that newly exclude the installed version", ["ansi-wl-pprint ^>=1.1.1"], ["ansi-wl-pprint ^>=1.0.2"], "blocked: dep=1"),
         ("blocks newly unmet lower bounds", ["ansi-wl-pprint >=1"], ["ansi-wl-pprint >=2"], "blocked: dep=1"),
         ("blocks exclusions that allow newer versions", ["ansi-wl-pprint >=1"], ["ansi-wl-pprint <1 || >=2"], "blocked: dep=1"),
         ("blocks empty candidate ranges", ["ansi-wl-pprint >=1"], ["ansi-wl-pprint >=2 && <1"], "blocked: dep=1"),
@@ -643,7 +660,19 @@ main = hspec $ do
               output `shouldNotContain` "dep: ansi-wl-pprint"
             else output `shouldNotContain` "dep-old:"
 
-    it "warns about pantry's revised static-bytes bound alongside the missing persistent-template" $ do
+    it "blocks the tightened hasql-pool bound until hasql-notifications relaxes it again" $ do
+      let (hackage, raw, baseExtra, name) = syncDepCheckDBsWithVersions
+            [ ("1.0", ["hasql-pool >=0.4 && <1.1"]),
+              ("1.1", ["hasql-pool >=0.5 && <0.6"]),
+              ("1.2", ["hasql-pool >=0.4.3.1 && <1.1"])
+            ] []
+          dependency = toArchLinuxName $ mkPackageName "hasql-pool"
+          desc = (baseExtra Map.! toArchLinuxName name) {_name = dependency, _version = "0.10.0.1", _rawVersion = "0.10.0.1-2"}
+      output <- runSyncDepCheckDBs True (hackage, raw, Map.insert dependency desc baseExtra, name)
+      output `shouldContain` "1.1 (blocked: dep=1), 1.2 (ok)"
+      output `shouldContain` "dep: hasql-pool requires >=0.5 && <0.6, [extra] has 0.10.0.1"
+
+    it "blocks pantry's new static-bytes failure and warns about the already missing persistent-template" $ do
       let (hackage, raw, baseExtra, name) = syncDepCheckDBsWithVersions
             [ ("1.0", ["static-bytes >=0.1.1", "persistent-template"]),
               ("2.0", ["static-bytes >=0.1.1 && <0.2", "persistent-template"])
@@ -651,8 +680,8 @@ main = hspec $ do
           dependency = toArchLinuxName $ mkPackageName "static-bytes"
           desc = (baseExtra Map.! toArchLinuxName name) {_name = dependency, _version = "0.2.0", _rawVersion = "0.2.0-1"}
       output <- runSyncDepCheckDBs True (hackage, raw, Map.insert dependency desc baseExtra, name)
-      output `shouldContain` "2.0 (existing: dep-old=2)"
-      output `shouldContain` "dep-old: static-bytes requires >=0.1.1 && <0.2, [extra] has 0.2.0"
+      output `shouldContain` "2.0 (blocked: dep=1, dep-old=1)"
+      output `shouldContain` "dep: static-bytes requires >=0.1.1 && <0.2, [extra] has 0.2.0"
       output `shouldContain` "dep-old: persistent-template requires >=0, [extra] missing"
 
     it "warns about missing dependencies already required by the installed version" $ do
@@ -684,7 +713,7 @@ main = hspec $ do
         output `shouldContain` (version <> " (blocked: dep=1)")
       output `shouldNotContain` "dep-old="
 
-    it "does not classify new build dependency failures as existing runtime failures" $ do
+    it "counts both failed ranges when a missing runtime dependency is also needed for setup" $ do
       let (_, baseRaw, extra, name) = syncDepCheckDBsWithVersions [("1.0", ["missing <1"]), ("2.0", ["missing <1"])] []
           raw = Map.adjust
             (\package ->
@@ -697,9 +726,21 @@ main = hspec $ do
             name
             baseRaw
       output <- runSyncDepCheckDBs True (Hackage.parseDB raw, raw, extra, name)
-      output `shouldContain` "2.0 (blocked: dep=1, dep-old=1)"
-      output `shouldContain` "dep: missing requires >=2, [extra] missing"
+      output `shouldContain` "2.0 (existing: dep-old=2)"
+      output `shouldContain` "dep-old: missing requires >=2, [extra] missing"
       output `shouldContain` "dep-old: missing requires <1, [extra] missing"
+
+    it "compares a runtime requirement with the installed test requirement on the same package" $ do
+      let (_, baseRaw, extra, name) = syncDepCheckDBsWithVersions [("1.0", []), ("2.0", ["missing >=2"])] []
+          testDeps = B8.pack "test-suite checks\n  type: exitcode-stdio-1.0\n  main-is: Test.hs\n  build-depends: missing >=1\n"
+          raw = Map.adjust
+            (\package -> package {RawHackage.versions = Map.adjust
+              (\version -> version {RawHackage.cabalFile = RawHackage.cabalFile version <> testDeps})
+              (parseVersion "1.0") (RawHackage.versions package)})
+            name baseRaw
+      output <- runSyncDepCheckDBs True (Hackage.parseDB raw, raw, extra, name)
+      output `shouldContain` "2.0 (existing: dep-old=1)"
+      output `shouldContain` "dep-old: missing requires >=2, [extra] missing"
 
     it "warns when changed build dependency bounds were already failing" $ do
       let (_, baseRaw, extra, name) = syncDepCheckDBsWithVersions [("1.0", ["missing <1"]), ("2.0", ["missing <1"])] []
@@ -783,25 +824,51 @@ main = hspec $ do
       output `shouldContain` "3.0 (blocked: rdep=1)"
       output `shouldNotContain` "rdep-old="
 
-    it "classifies each dependency source separately and counts failing ranges" $ do
+    it "classifies all failing ranges of a reverse dependency together" $ do
       output <- runSyncDepCheck True [] [("both", [Run], "<2"), ("both", [Make, Check], "<1")]
-      output `shouldContain` "2.0 (blocked: rdep=1, rdep-old=2)"
-      output `shouldContain` "rdep: haskell-both Depends requires <2"
+      output `shouldContain` "2.0 (existing: rdep-old=3)"
+      output `shouldContain` "rdep-old: haskell-both Depends requires <2"
       output `shouldContain` "rdep-old: haskell-both MakeDepends requires <1"
       output `shouldContain` "rdep-old: haskell-both CheckDepends requires <1"
+
+    it "keeps the warning when an update fixes setup but breaks runtime for the same package" $ do
+      output <- runSyncDepCheck True [] [("both", [Run], "<2"), ("both", [Make], ">=2")]
+      output `shouldContain` "2.0 (existing: rdep-old=1)"
+      output `shouldContain` "rdep-old: haskell-both Depends requires <2"
+      output `shouldNotContain` "rdep: haskell-both"
+
+    it "checks a runtime bound even when extra only lists a build dependency" $ do
+      let (hackage, raw, baseExtra, target) = syncDepCheckDBs [] [("both", [Run], "<2"), ("both", [Make], ">=0")]
+          extra = Map.adjust (\desc -> desc {_depends = []}) (toArchLinuxName $ mkPackageName "both") baseExtra
+      output <- runSyncDepCheckDBs True (hackage, raw, extra, target)
+      output `shouldContain` "2.0 (blocked: rdep=1)"
+      output `shouldContain` "rdep: haskell-both Depends requires <2"
+
+    it "checks all component ranges even when the first runtime bound was satisfied" $ do
+      let (_, baseRaw, extra, target) = syncDepCheckDBs [] [("both", [Run], "<2")]
+          executable = B8.pack "executable tool\n  main-is: Main.hs\n  build-depends: Diff <1\n"
+          raw = Map.adjust
+            (\package -> package {RawHackage.versions = Map.map
+              (\version -> version {RawHackage.cabalFile = RawHackage.cabalFile version <> executable})
+              (RawHackage.versions package)})
+            (mkPackageName "both") baseRaw
+      output <- runSyncDepCheckDBs True (Hackage.parseDB raw, raw, extra, target)
+      output `shouldContain` "2.0 (existing: rdep-old=2)"
+      output `shouldContain` "rdep-old: haskell-both Depends requires <2"
+      output `shouldContain` "rdep-old: haskell-both Depends requires <1"
 
     it "keeps direct dependency failures blocking alongside existing reverse failures" $ do
       output <- runSyncDepCheck False ["missing >=1"] [("old", [Run], "<1")]
       output `shouldContain` "2.0 (blocked: dep=1, rdep-old=1)"
 
   describe "standalone reverse dependency failure classification" $ do
-    it "marks and counts new and existing failures separately for each source" $ do
+    it "counts all failing sources as existing if any source already failed" $ do
       let reverseDep =
             ReverseDep (toArchLinuxName $ mkPackageName "both")
               [(Run, parseRange "<2"), (Make, parseRange "<1"), (Check, parseRange "<1")]
           (doc, counts) = RDepCheck.checkReverseDep (Just (parseVersion "1.0", parseVersion "2.0")) reverseDep
-      counts `shouldBe` RDepCheck.FailureCounts 1 2
-      show doc `shouldContain` "rdep: 2.0 is outside Depends range (<2)"
+      counts `shouldBe` RDepCheck.FailureCounts 0 3
+      show doc `shouldContain` "rdep-old: 2.0 is outside Depends range (<2)"
       show doc `shouldContain` "rdep-old: 2.0 is outside MakeDepends range (<1)"
       show doc `shouldContain` "rdep-old: 2.0 is outside CheckDepends range (<1)"
 
@@ -1237,6 +1304,15 @@ main = hspec $ do
       show doc `shouldContain` "revision 0 (rdep=1, rdep-old=0):"
       show doc `shouldContain` "rdep-old: 2.0 is outside Depends range (<1)"
       show doc `shouldContain` "rdep: 2.0 is outside Depends range (<2)"
+
+    it "checks all installed ranges separately for each revision" $ do
+      let name = toArchLinuxName $ mkPackageName "revised"
+          revision setup = Right $ ReverseDep name [(Run, parseRange "<2"), (Make, parseRange setup)]
+          versions = Just (parseVersion "1.0", parseVersion "2.0")
+          (doc, counts) = RDepCheck.checkReverseDepRevisions versions name (revision ">=2") (revision ">=1")
+      counts `shouldBe` RDepCheck.FailureCounts 0 1
+      show doc `shouldContain` "latest revision (rdep=0, rdep-old=1):"
+      show doc `shouldContain` "revision 0 (rdep=1, rdep-old=0):"
 
     it "shows when a revision changes whether the candidate is accepted" $ do
       let (doc, counts) = revisionComparison (Just $ parseVersion "2.0") "<2" "<3"

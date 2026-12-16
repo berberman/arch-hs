@@ -365,16 +365,27 @@ spec = describe "coordinated update planner" $ do
       output `shouldContain` "dep-old: alpha requires bravo <2"
       output `shouldContain` "dep: alpha requires bravo <2"
 
-    it "shows revision-added upper bounds already exceeded by existing dependencies as warnings" $ do
+    it "reports a reverse dependency status change caused by another component's revision" $ do
+      let specs bound =
+            [ ("alpha", [], [("2.0", [])]),
+              ("consumer", ["alpha"], [("1.0", lib ["alpha <2"] <> testSuite ["alpha " <> bound])])
+            ]
+      result <- runRevisionPlan False [("alpha", Just "2.0")] (specs ">=2") (specs ">=1")
+      assertWorking result [("alpha", "2.0")]
+      length (Plan.planRevisionNotes result) `shouldBe` 1
+      let output = show $ Plan.prettyPlanResult result
+      output `shouldContain` "rdep-old: haskell-consumer Depends requires alpha <2"
+      output `shouldContain` "rdep: haskell-consumer Depends requires alpha <2"
+
+    it "blocks a newly unmet upper bound added by a revision" $ do
       let specs range =
-            [("alpha", ["bravo"], [("1.0", lib ["bravo >=0"]), ("1.1", lib ["bravo " <> range]), ("2.0", [])]), ("bravo", [], [])]
-      result <- runRevisionPlan True [("alpha", Nothing)] (specs "<1") (specs ">=0")
-      assertWorking result [("alpha", "1.1")]
-      length (Plan.planWarnings result) `shouldBe` 1
+            [("alpha", ["bravo"], [("1.0", lib ["bravo >=0"]), ("1.1", lib ["bravo " <> range])]), ("bravo", [], [])]
+      result <- runRevisionPlan False [("alpha", Just "1.1")] (specs "<1") (specs ">=0")
+      assertBlocked result "dep: alpha requires bravo <1"
+      length (Plan.planWarnings result) `shouldBe` 0
       length (Plan.planRevisionNotes result) `shouldBe` 1
       let output = show $ Plan.prettyPlanResult result
       output `shouldContain` "latest revision: <1"
-      output `shouldContain` "dep-old: alpha requires bravo <1"
       output `shouldContain` "revision 0: >=0 (ok)"
 
     it "does not duplicate semantically equivalent ranges" $ do
@@ -384,13 +395,13 @@ spec = describe "coordinated update planner" $ do
       length (Plan.planRevisionNotes result) `shouldBe` 0
 
     forM_
-      [ ("passing", "<3", "<4", True),
-        ("blocking", ">=3", ">=4", False),
-        ("warning", "<1", "<0.5", True)
-      ] $ \(outcome, latest, original, ready) ->
+      [ ("passing", ">=0", "<3", "<4", True),
+        ("blocking", ">=0", ">=3", ">=4", False),
+        ("warning", "<1", "<1", "<0.5", True)
+      ] $ \(outcome, baseline, latest, original, ready) ->
         it ("hides different candidate ranges with the same " <> outcome <> " outcome") $ do
           let specs range =
-                [("alpha", ["bravo"], [("1.0", lib ["bravo >=0"]), ("2.0", lib ["bravo " <> range])]), ("bravo", [], [("2.0", [])])]
+                [("alpha", ["bravo"], [("1.0", lib ["bravo " <> baseline]), ("2.0", lib ["bravo " <> range])]), ("bravo", [], [("2.0", [])])]
           result <- runRevisionPlan False [("alpha", Just "2.0"), ("bravo", Just "2.0")] (specs latest) (specs original)
           Plan.planIsReady result `shouldBe` ready
           length (Plan.planRevisionNotes result) `shouldBe` 0
@@ -477,16 +488,25 @@ spec = describe "coordinated update planner" $ do
     show (Plan.prettyPlanResult result) `shouldContain` "dep-old: alpha requires bravo <1"
 
   forM_ ["<1", "<=0.9", "==0.9", ">=0.8 && <1", "<0.5 || ==0.9"] $ \range ->
-    it ("does not skip an incremental release for an already exceeded upper bound " <> range) $ do
+    it ("skips an incremental release that adds an unmet upper bound " <> range) $ do
       result <- runPlan True [("alpha", Nothing)]
         [ ("alpha", ["bravo"], [("1.0", lib ["bravo >=0"]), ("1.1", lib ["bravo " <> range]), ("2.0", lib ["bravo >=1"])]),
           ("bravo", [], [])
         ]
-      assertWorking result [("alpha", "1.1")]
-      length (Plan.planWarnings result) `shouldBe` 1
-      show (Plan.prettyPlanResult result) `shouldContain` "dep-old: alpha requires bravo"
+      assertWorking result [("alpha", "2.0")]
+      length (Plan.planWarnings result) `shouldBe` 0
 
-  it "keeps Stack 2.11.1 despite revised upper bounds already exceeded by repository dependencies" $ do
+  it "skips a release that tightens a previously satisfied upper bound" $ do
+    let specs =
+          [ ("alpha", ["bravo"], [("1.0", lib ["bravo <2"]), ("1.1", lib ["bravo <1"]), ("1.2", lib ["bravo <2"])]),
+            ("bravo", [], [])
+          ]
+    blocked <- runPlan False [("alpha", Just "1.1")] specs
+    assertBlocked blocked "dep: alpha requires bravo <1"
+    solved <- runPlan True [("alpha", Nothing)] specs
+    assertWorking solved [("alpha", "1.2")]
+
+  it "skips Stack 2.11.1 when its revised upper bounds introduce failures" $ do
     let dependencies =
           [("casa-client", "0.0.4", ">=0", "<0.0.2"),
            ("hpack", "0.38.0", ">=0", "<0.35.3"),
@@ -502,10 +522,11 @@ spec = describe "coordinated update planner" $ do
         installed = Map.fromList $ (toArchLinuxName $ name "stack", "2.9.3.1")
           : [(toArchLinuxName $ name package, release) | (package, release, _, _) <- dependencies]
         repository = Map.mapWithKey (\package desc -> desc {_version = installed Map.! package, _rawVersion = installed Map.! package <> "-1"}) extra
+    blocked <- requireResult =<< runDB False [("stack", Just "2.11.1")] repository raw
+    length (Plan.planProblems blocked) `shouldBe` length dependencies
     result <- requireResult =<< runDB True [("stack", Nothing)] repository raw
-    assertWorking result [("stack", "2.11.1")]
-    length (Plan.planWarnings result) `shouldBe` length dependencies
-    Plan.plansTried result `shouldBe` 1
+    assertWorking result [("stack", "2.15.7")]
+    length (Plan.planWarnings result) `shouldBe` 0
 
   forM_ [">=2", "<1 || >=2", ">=2 && <1"] $ \range ->
     it ("still blocks newly unmet lower bounds and exclusions " <> range) $ do
@@ -532,14 +553,14 @@ spec = describe "coordinated update planner" $ do
     assertBlocked result "dep: alpha requires bravo <1"
     length (Plan.planWarnings result) `shouldBe` 0
 
-  it "does not propagate already exceeded upper bounds of added packages" $ do
+  it "propagates newly unmet upper bounds of packages required by the solver" $ do
     result <- runPlan True [("alpha", Just "2.0")]
       [ ("alpha", [], [("2.0", lib ["bravo ==2.0"])]),
         ("bravo", ["charlie"], [("1.0", lib ["charlie >=0"]), ("2.0", lib ["charlie <1"])]),
         ("charlie", [], [])
       ]
-    assertWorking result [("alpha", "2.0"), ("bravo", "2.0")]
-    show (Plan.prettyPlanResult result) `shouldContain` "dep-old: bravo requires charlie <1"
+    assertBlocked result "no installed or newer preferred version of charlie satisfies <1"
+    show (Plan.prettyPlanResult result) `shouldContain` "bravo 2.0 Depends requires charlie <1"
 
   it "does not propagate existing transitive mismatches as hard requirements" $ do
     result <- runPlan True [("alpha", Just "2.0")]
@@ -556,7 +577,7 @@ spec = describe "coordinated update planner" $ do
     assertWorking result [("alpha", "2.0")]
     length (Plan.planWarnings result) `shouldBe` 0
 
-  it "retains build dependency provenance when baseline ranges duplicate runtime ranges" $ do
+  it "keeps both warnings when identical runtime and test requirements diverge" $ do
     result <- runPlan True [("alpha", Just "2.0")]
       [ ("alpha", [],
           [ ("1.0", lib ["bravo <1"] <> testSuite ["bravo <1"]),
@@ -565,15 +586,24 @@ spec = describe "coordinated update planner" $ do
         ("bravo", [], [])
       ]
     assertWorking result [("alpha", "2.0")]
+    length (Plan.planWarnings result) `shouldBe` 2
     show (Plan.prettyPlanResult result) `shouldContain` "dep-old: alpha requires bravo"
 
-  it "does not hide new setup failures behind an existing library mismatch" $ do
+  it "keeps an existing library mismatch as a warning when it moves to setup" $ do
     result <- runPlan False [("alpha", Just "2.0")]
       [ ("alpha", ["bravo"], [("1.0", lib ["bravo <1"]), ("2.0", lib ["bravo >=1"] <> ["custom-setup", "  setup-depends: bravo <1"])]),
         ("bravo", [], [])
       ]
-    assertBlocked result "dep: alpha requires bravo <1"
-    length (Plan.planWarnings result) `shouldBe` 0
+    assertWorking result [("alpha", "2.0")]
+    show (Plan.prettyPlanResult result) `shouldContain` "dep-old: alpha requires bravo <1"
+
+  forM_ [("<1", "1.1"), (">=1", "1.2")] $ \(baseline, expected) ->
+    it ("compares runtime bounds against an installed test dependency " <> baseline) $ do
+      result <- runPlan True [("alpha", Nothing)]
+        [ ("alpha", [], [("1.0", testSuite ["bravo " <> baseline]), ("1.1", lib ["bravo <1"]), ("1.2", lib ["bravo >=1"])]),
+          ("bravo", [], [])
+        ]
+      assertWorking result [("alpha", expected)]
 
   it "classifies existing direct failures against installed dependency versions" $ do
     result <- runPlan False [("alpha", Just "2.0"), ("bravo", Just "2.0")]
@@ -980,6 +1010,19 @@ spec = describe "coordinated update planner" $ do
     length (Plan.planWarnings result) `shouldBe` 1
     show (Plan.prettyPlanResult result) `shouldContain` "rdep-old: haskell-consumer"
 
+  it "keeps a reverse dependent installed when one of its requirements already fails" $ do
+    let specs =
+          [ ("alpha", [], [("2.0", [])]),
+            ("consumer", ["alpha"], [("1.0", lib ["alpha <2"] <> testSuite ["alpha <1"]), ("2.0", [])])
+          ]
+    forM_ [False, True] $ \solve -> do
+      result <- runPlan solve [("alpha", Just "2.0")] specs
+      assertWorking result [("alpha", "2.0")]
+      length (Plan.planWarnings result) `shouldBe` 2
+      let output = show $ Plan.prettyPlanResult result
+      output `shouldContain` "rdep-old: haskell-consumer Depends requires alpha <2"
+      output `shouldContain` "rdep-old: haskell-consumer MakeDepends requires alpha <1"
+
   it "updates newly broken reverse dependencies alongside existing warnings" $ do
     result <- runPlan True [("alpha", Just "2.0")]
       [ ("alpha", [], [("2.0", [])]),
@@ -1352,13 +1395,13 @@ spec = describe "coordinated update planner" $ do
       assertWorking result [("ghc", "9.6.7")]
       show (Plan.prettyPlanResult result) `shouldContain` "rdep-old: haskell-consumer"
 
-    it "retains incremental updates for exceeded bounds unchanged by the compiler" $ do
+    it "skips a newly unmet package bound even when the compiler leaves it unchanged" $ do
       result <- runToolchainPlan True [("ghc", Nothing), ("alpha", Nothing)]
         [ ("alpha", ["bravo"], [("1.0", lib ["bravo >=0"]), ("1.1", lib ["bravo <1"]), ("1.2", lib ["bravo >=0"])]),
           ("bravo", [], [])
         ]
-      assertWorking result [("ghc", "9.6.7"), ("alpha", "1.1")]
-      show (Plan.prettyPlanResult result) `shouldContain` "dep-old: alpha requires bravo <1"
+      assertWorking result [("ghc", "9.6.7"), ("alpha", "1.2")]
+      length (Plan.planWarnings result) `shouldBe` 0
 
     it "never updates a bundled library independently to repair a GHC plan" $ do
       let (extra, raw) = toolchainFixture [("consumer", [], [("1.0", lib ["base ==1.0 || >=3"])])]

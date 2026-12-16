@@ -11,7 +11,11 @@ The changelog is available [on GitHub][2].
 
 - Retry Git and Mercurial metadata that declares a newer `cabal-version` using the highest supported specification and warn about affected releases
 
-- Align `arch-hs-sync check --depcheck` with `arch-hs-plan` by reporting upper bounds already exceeded by existing dependencies as `dep-old` warnings
+- Block newly unmet dependency bounds in `arch-hs-plan` and `arch-hs-sync check --depcheck`, including upper bounds added or tightened by a Hackage revision
+
+- Classify direct and reverse dependency failures by package pair across runtime, setup, build and test requirements in `arch-hs-sync`, `arch-hs-plan` and `arch-hs-rdepcheck`, while still reporting each failing range
+
+- Check all Cabal component bounds on a reverse dependency target in `arch-hs-sync` and `arch-hs-rdepcheck`, including bounds hidden by the dependency category in [extra]
 
 - Print `bumppkg <pkgbase> <newversion> 0` for each planned Arch package base before `dorebuild` in `arch-hs-plan`
 

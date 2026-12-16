@@ -1,5 +1,4 @@
 {-# LANGUAGE ConstraintKinds #-}
-{-# LANGUAGE NamedFieldPuns #-}
 {-# LANGUAGE OverloadedStrings #-}
 {-# LANGUAGE RecordWildCards #-}
 {-# LANGUAGE TypeApplications #-}
@@ -16,7 +15,7 @@ import Data.Maybe (catMaybes, fromMaybe, isJust)
 import Data.Ord (Down (..))
 import qualified Data.Set as Set
 import Diff (cabalDiffWith)
-import Distribution.ArchHs.DepCheck (DirectDependencies (..), VersionedList, directDependencyComponents, existingRangeFailure)
+import Distribution.ArchHs.DepCheck (VersionedList, directDependencies)
 import Distribution.ArchHs.Exception
 import Distribution.ArchHs.Extensions
 import Distribution.ArchHs.ExtraDB (versionInExtra)
@@ -106,24 +105,16 @@ currentVersion name = do
   maybe (throw $ VersionNoParse raw) pure $ simpleParsec raw
 
 data DependencyCache = DependencyCache
-  { cachedDependencies :: Map.Map (Version, PackageName, Version) (Either MyException DirectDependencies),
+  { cachedDependencies :: Map.Map (Version, PackageName, Version) (Either MyException (VersionedList, VersionedList)),
     cachedDependencyConditions :: Map.Map (PackageName, Version) [VersionRange],
-    cachedDependencyVariants :: Map.Map (PackageName, Version, [Bool]) (Either MyException DirectDependencies),
-    cachedExistingDependencies :: Map.Map PackageName ExistingDependencies,
+    cachedDependencyVariants :: Map.Map (PackageName, Version, [Bool]) (Either MyException (VersionedList, VersionedList)),
+    cachedExistingFailures :: Map.Map PackageName ExistingFailures,
     cachedCandidateChecks :: Map.Map (Version, PackageName, Version, Bool, Map.Map PackageName Version) ([PlanProblem], [PlanProblem]),
     cachedToolchain :: Maybe Toolchain,
     cachedGHCProvided :: Set.Set PackageName
   }
-type ExistingDependencies = Map.Map (DepSrc, PackageName) (VersionRange, Maybe Version)
+type ExistingFailures = Set.Set PackageName
 type ReverseChecks = [(PackageName, [ReverseDep], [SkippedReverseDep])]
-
-dependencyParts :: DirectDependencies -> (VersionedList, VersionedList)
-dependencyParts DirectDependencies {directDepends, directMakeDepends} = (directDepends, directMakeDepends)
-
-previousDependencies :: DependencyCache -> Version -> PackageName -> Version -> Maybe (VersionedList, VersionedList)
-previousDependencies cache compiler name version =
-  Map.lookup (compiler, name, version) (cachedDependencies cache)
-    >>= either (const Nothing) (Just . dependencyParts)
 
 emptyDependencies :: ExtraDB -> DependencyCache
 emptyDependencies extra = DependencyCache Map.empty Map.empty Map.empty Map.empty Map.empty Nothing (ghcProvidedPackages extra)
@@ -450,24 +441,15 @@ inspectConstraint owner option cache = case optionVersion option of
   Nothing -> pure (ConstraintView False 0 [], cache)
   Just version -> do
     (parsed, loaded) <- loadDependencies owner version $ searchDependencies cache
-    (existing, known) <- existingDependencies owner loaded
-    compiler <- ask @Version
+    (existing, known) <- existingDependencyFailures owner loaded
     let updated = optionUpdated option
-        repository = not updated
-        checkingCompiler = isJust $ cachedToolchain known
-        previous = previousDependencies known compiler owner version
-        activeRanges = case parsed of
-          Left _ -> []
-          Right parts -> tagDependencies parts
-    ranges <- fmap catMaybes $ forM activeRanges $ \(src, dependency, range) ->
-      if updated || checkingCompiler
-        then pure $ if dependencyWasBroken previous known existing src dependency range then Nothing else Just (dependency, range)
-        else if Set.member (toArchLinuxName owner) $ Map.findWithDefault Set.empty (toArchLinuxName dependency) (searchReversePackages cache)
-          then do
-            installed <- availableVersion known Map.empty dependency
-            pure $ if maybe False (not . (`withinRange` range)) installed then Nothing else Just (dependency, range)
-          else pure Nothing
-    pure (ConstraintView updated (case parsed of Left _ | not repository -> 1; _ -> 0) ranges,
+        required = either (const []) (requiredDependencies existing) parsed
+        ranges
+          | updated || isJust (cachedToolchain known) = required
+          | otherwise = filter isReverseDependency required
+        isReverseDependency (dependency, _) =
+          Set.member (toArchLinuxName owner) $ Map.findWithDefault Set.empty (toArchLinuxName dependency) (searchReversePackages cache)
+    pure (ConstraintView updated (case parsed of Left _ | updated -> 1; _ -> 0) ranges,
       cache {searchDependencies = known})
 
 introduceConstraints :: PlanEffects r => Map.Map PackageName [Version] -> Set.Set PackageName -> ConstraintProblem -> Sem r ConstraintProblem
@@ -509,13 +491,8 @@ introduceConstraints requested = go
           case found of
             Left _ -> pure (owners, cache)
             Right version -> do
-              (parsed, loaded) <- loadDependencies owner version $ searchDependencies cache
-              installed <- availableVersion loaded Map.empty target
-              let ranges = case parsed of
-                    Left _ -> []
-                    Right parts -> [range | (_, dependency, range) <- tagDependencies parts, dependency == target,
-                      not $ maybe False (not . (`withinRange` range)) installed]
-                  broken = any (\option -> optionUpdated option && any (\range -> maybe True (not . (`withinRange` range)) $ optionVersion option) ranges) $ IntMap.elems values
+              (ranges, loaded) <- requiredRangesFor owner version target $ searchDependencies cache
+              let broken = any (\option -> optionUpdated option && any (\range -> maybe True (not . (`withinRange` range)) $ optionVersion option) ranges) $ IntMap.elems values
               pure ([owner | broken] <> owners, cache {searchDependencies = loaded})
 
 expandConstraints :: PlanEffects r => Map.Map PackageName [Version] -> [(PackageName, Int)] -> ConstraintProblem -> Sem r ConstraintProblem
@@ -733,16 +710,7 @@ repairBounds releases indices selected problems initial = foldM collect (uncheck
         then pure ([], toolchain)
         else case candidate of
           Nothing -> pure ([], toolchain)
-          Just version -> do
-            (parsed, loaded) <- loadDependencies owner version toolchain
-            (existing, loaded') <- existingDependencies owner loaded
-            compiler <- ask @Version
-            let previous = previousDependencies loaded' compiler owner version
-                required = case parsed of
-                  Left _ -> []
-                  Right parts -> [range | (src, name, range) <- tagDependencies parts, name == dependency,
-                    not $ dependencyWasBroken previous loaded' existing src name range]
-            pure (required, loaded')
+          Just version -> requiredRangesFor owner version dependency toolchain
       let summarize (minimumFailures, mandatory, alternatives, minimumCost, compilerFailures) (actual, dependencyCost) =
             let count = length [range | range <- ranges, maybe True (not . (`withinRange` range)) actual]
                 changed = Map.fromListWith max $ [(owner, ownerCost) | ownerCost > 0] <>
@@ -784,14 +752,11 @@ unavoidableFailures releases indices initial = foldM collect (0, initial) $ Map.
 
     candidateFailures owner (counts, cache) candidate = do
       (parsed, loaded) <- loadDependencies owner candidate $ searchDependencies cache
-      (existing, known) <- existingDependencies owner loaded
-      compiler <- ask @Version
-      let previous = previousDependencies known compiler owner candidate
-          grouped = case parsed of
+      (existing, known) <- existingDependencyFailures owner loaded
+      let grouped = case parsed of
             Left _ -> Map.empty
             Right parts -> Map.fromListWith (<>)
-              [(dependency, [range]) | (src, dependency, range) <- tagDependencies parts,
-                not $ dependencyWasBroken previous known existing src dependency range]
+              [(dependency, [range]) | (dependency, range) <- requiredDependencies existing parts]
       (count, checked) <- foldM dependencyFailures (0, cache {searchDependencies = known}) $ Map.toList grouped
       pure (count : counts, checked)
 
@@ -874,7 +839,7 @@ repairChoices movable indices problems cache = foldM repair ([], cache) problems
     acceptsCurrent _ _ _ _ [] dependencies = pure (False, dependencies)
     acceptsCurrent required owner dependency actual (candidate : rest) dependencies = do
       (parsed, dependencies') <- loadDependencies owner candidate dependencies
-      (existing, dependencies'') <- existingDependencies owner dependencies'
+      (existing, dependencies'') <- existingDependencyFailures owner dependencies'
       case parsed of
         -- Unknown metadata must not strengthen a lower bound.
         Left _ -> pure (True, dependencies'')
@@ -895,14 +860,14 @@ requestedRanges choices cache = foldM collect (Map.empty, Map.empty, cache) (Map
   where
     collect (required, origins, known) (name, releases) = do
       tracePlan $ "Required ranges for " <> unPackageName name <> ": " <> show (length releases) <> " releases"
-      (existing, known') <- existingDependencies name known
+      (existing, known') <- existingDependencyFailures name known
       (common, sources, known'') <- foldM
         (\(previous, previousSources, parsed) release -> do
           (result, parsed') <- loadDependencies name release parsed
           let dependencies = case result of
                 Left _ -> []
                 Right parts -> [(src, dependency, range) | (src, dependency, range) <- tagDependencies parts,
-                  not $ existingDependencyFailure existing src dependency range]
+                  Set.notMember dependency existing]
               bounds = Map.fromListWith intersectVersionRanges [(dependency, range) | (_, dependency, range) <- dependencies]
               dependencySources = Map.fromListWith Set.union [(dependency, Set.singleton src) | (src, dependency, _) <- dependencies]
           pure (Just $ maybe bounds (Map.intersectionWith unionVersionRanges bounds) previous,
@@ -960,7 +925,7 @@ propagateRanges includeReverse requested initial = go (Map.keysSet $ searchRequi
                   let combined = Map.map simplifyVersionRange $ Map.unionWith intersectVersionRanges (searchRequiredRanges known') implied
                       forward = known' {searchDependencies = dependencies, searchRequiredRanges = combined,
                         searchRangeOrigins = Map.unionWith Map.union origins (searchRangeOrigins known')}
-                  expanded <- if includeReverse then forceReverseUpdates name eligible current forward else pure forward
+                  expanded <- if includeReverse then forceReverseUpdates name eligible forward else pure forward
                   let finalRanges = searchRequiredRanges expanded
                       changed = Map.keysSet $ Map.filterWithKey
                         (\dependency range -> maybe True ((/= asVersionIntervals range) . asVersionIntervals) $ Map.lookup dependency $ searchRequiredRanges cache)
@@ -969,7 +934,7 @@ propagateRanges includeReverse requested initial = go (Map.keysSet $ searchRequi
 
 compatibleReleases :: PlanEffects r => PackageName -> [Version] -> SearchCache -> Sem r ([Version], SearchCache)
 compatibleReleases name releases cache = do
-  (existing, known) <- existingDependencies name (searchDependencies cache)
+  (existing, known) <- existingDependencyFailures name (searchDependencies cache)
   (compatible, dependencies) <- foldM
     (\(accepted, parsed) version -> do
       (result, parsed') <- loadDependencies name version parsed
@@ -983,11 +948,11 @@ compatibleReleases name releases cache = do
     ([], known) releases
   pure (reverse compatible, cache {searchDependencies = dependencies})
 
--- If every possible target release breaks a previously satisfied repository
--- range, that reverse dependent must also update. Unrepairable dependents stay
+-- If every possible target release breaks a compatible installed package
+-- pair, that reverse dependent must also update. Unrepairable dependents stay
 -- in the normal search so other parts of a blocked plan can still improve.
-forceReverseUpdates :: PlanEffects r => PackageName -> [Version] -> Maybe Version -> SearchCache -> Sem r SearchCache
-forceReverseUpdates target eligible current initial =
+forceReverseUpdates :: PlanEffects r => PackageName -> [Version] -> SearchCache -> Sem r SearchCache
+forceReverseUpdates target eligible initial =
   foldM force initial $ Set.toList $ Map.findWithDefault Set.empty (toArchLinuxName target) (searchReversePackages initial)
   where
     force cache archName
@@ -998,25 +963,21 @@ forceReverseUpdates target eligible current initial =
           case installed of
             Left _ -> pure cache
             Right version -> do
-              (result, dependencies) <- loadDependencies owner version (searchDependencies cache)
+              (ranges, dependencies) <- requiredRangesFor owner version target (searchDependencies cache)
               let known = cache {searchDependencies = dependencies}
-              case result of
-                Left _ -> pure known
-                Right (depends, makeDepends) -> do
-                  let ranges = [range | (name, range) <- depends <> makeDepends, name == target, maybe True (`withinRange` range) current]
-                  if any (\candidate -> all (withinRange candidate) ranges) eligible
-                    then pure known
-                    else do
-                      discovered <- discoverVersions owner known
-                      (releases, checked) <- compatibleReleases owner (Map.findWithDefault [] owner $ searchChoices discovered) discovered
-                      if null releases
-                        then pure checked
-                        else pure checked
-                          { searchRequiredRanges = Map.insertWith (\a b -> simplifyVersionRange $ intersectVersionRanges a b) owner
-                              (foldr (unionVersionRanges . thisVersion) noVersion releases) (searchRequiredRanges checked),
-                            searchRangeOrigins = Map.insertWith Map.union owner (Map.singleton target $ ReverseUpdateOrigin eligible)
-                              (searchRangeOrigins checked)
-                          }
+              if any (\candidate -> all (withinRange candidate) ranges) eligible
+                then pure known
+                else do
+                  discovered <- discoverVersions owner known
+                  (releases, checked) <- compatibleReleases owner (Map.findWithDefault [] owner $ searchChoices discovered) discovered
+                  if null releases
+                    then pure checked
+                    else pure checked
+                      { searchRequiredRanges = Map.insertWith (\a b -> simplifyVersionRange $ intersectVersionRanges a b) owner
+                          (foldr (unionVersionRanges . thisVersion) noVersion releases) (searchRequiredRanges checked),
+                        searchRangeOrigins = Map.insertWith Map.union owner (Map.singleton target $ ReverseUpdateOrigin eligible)
+                          (searchRangeOrigins checked)
+                      }
 
 -- Adding a package starts at its next preferred release and costs one step,
 -- just like advancing an existing target by one release.
@@ -1074,13 +1035,13 @@ checkSet installed selected reverseChecks cache = do
           unreadable = [UncheckedReverseDependency (toArchLinuxName name) ["ghc"] (VersionNoParse raw) | (name, raw) <- owners, Nothing <- [simpleParsec @Version raw]]
       (problems, warnings, known) <- checkCandidates True [(name, version) | (name, raw) <- owners, Just version <- [simpleParsec raw]] candidateCache
       pure (problems, unreadable <> warnings, known)
-  let reverseProblems = concat
-        [ [ ReverseDependencyProblem (reverseDepName dep) target src range (selected Map.! target)
-            | dep <- deps,
-              (src, range) <- reverseDepRanges dep,
-              not $ withinRange (selected Map.! target) range
-          ]
-          | (target, deps, _) <- reverseChecks
+  let reverseProblems =
+        [ (old, ReverseDependencyProblem (reverseDepName dep) target src range candidate)
+          | (target, deps, _) <- reverseChecks,
+            let candidate = selected Map.! target,
+            dep <- deps,
+            let old = reverseDepFails (Map.lookup target installed) dep,
+            (src, range) <- versionFailures (Just candidate) (reverseDepRanges dep)
         ]
       unchecked = Map.fromListWith
         (\(err, a) (_, b) -> (err, Set.union a b))
@@ -1089,20 +1050,16 @@ checkSet installed selected reverseChecks cache = do
             dep <- skipped
         ]
       unverified = [UncheckedReverseDependency name (Set.toList targets) err | ((name, _), (err, targets)) <- Map.toList unchecked]
-      (existing, introduced) = partition alreadyBroken reverseProblems
-      alreadyBroken (ReverseDependencyProblem _ target _ range _) =
-        maybe False (not . (`withinRange` range)) $ Map.lookup target installed
-      alreadyBroken _ = False
-  pure (directProblems <> repositoryProblems <> introduced, directWarnings <> repositoryWarnings <> existing <> unverified, cache')
+      (existing, introduced) = partition fst reverseProblems
+  pure (directProblems <> repositoryProblems <> map snd introduced, directWarnings <> repositoryWarnings <> map snd existing <> unverified, cache')
   where
     checkCandidates _ [] known = pure ([], [], known)
     checkCandidates repository ((name, version) : rest) known = do
       (dependencies, known') <- loadDependencies name version known
-      (existing, known'') <- existingDependencies name known'
+      (existing, known'') <- existingDependencyFailures name known'
       compiler <- ask @Version
-      let previous = previousDependencies known'' compiler name version
-          proposedCompiler = maybe compiler toolchainVersion $ cachedToolchain known''
-          targets = either (const Set.empty) (Set.fromList . fmap (\(_, dependency, _) -> dependency) . tagDependencies) dependencies
+      let proposedCompiler = maybe compiler toolchainVersion $ cachedToolchain known''
+          targets = either (const Set.empty) (Set.fromList . fmap fst . uncurry (<>)) dependencies
           key = (proposedCompiler, name, version, repository, Map.restrictKeys selected targets)
       (failures, warnings, checked) <- case Map.lookup key $ cachedCandidateChecks known'' of
         Just (failures, warnings) -> pure (failures, warnings, known'')
@@ -1116,7 +1073,7 @@ checkSet installed selected reverseChecks cache = do
                     _ -> DependencyProblem name dependency range actual
               pure $ if unknownCompilerTool known'' dependency
                 then [(True, UncheckedCompilerTool name dependency range)]
-                else [(dependencyWasBroken previous known'' existing src dependency range, problem) | maybe True (not . (`withinRange` range)) actual])
+                else [(Set.member dependency existing, problem) | maybe True (not . (`withinRange` range)) actual])
           let (old, introduced) = partition fst problems
               failures = snd <$> introduced
               warnings = snd <$> old
@@ -1133,12 +1090,10 @@ loadDependencies ::
 loadDependencies name version known = do
   installedCompiler <- ask @Version
   let compiler = maybe installedCompiler toolchainVersion $ cachedToolchain known
-  (dependencies, cache) <- loadDependencyComponentsWith compiler name version known
-  baselineCache <- if compiler == installedCompiler then pure cache else snd <$> loadDependencyComponentsWith installedCompiler name version cache
-  pure (dependencyParts <$> dependencies, baselineCache)
+  loadDependenciesWith compiler name version known
 
-loadDependencyComponentsWith :: PlanEffects r => Version -> PackageName -> Version -> DependencyCache -> Sem r (Either MyException DirectDependencies, DependencyCache)
-loadDependencyComponentsWith compiler name version known = case Map.lookup (compiler, name, version) (cachedDependencies known) of
+loadDependenciesWith :: PlanEffects r => Version -> PackageName -> Version -> DependencyCache -> Sem r (Either MyException (VersionedList, VersionedList), DependencyCache)
+loadDependenciesWith compiler name version known = case Map.lookup (compiler, name, version) (cachedDependencies known) of
   Just cached -> pure (cached, known)
   Nothing -> case Map.lookup (name, version) (cachedDependencyConditions known) >>= \conditions ->
     Map.lookup (name, version, fmap (withinRange compiler) conditions) (cachedDependencyVariants known) of
@@ -1149,7 +1104,7 @@ loadDependencyComponentsWith compiler name version known = case Map.lookup (comp
         let conditions = either (const []) compilerConditions parsed
         dependencies <- case parsed of
           Left err -> pure $ Left err
-          Right cabal -> try @MyException $ local @Version (const compiler) $ localDependencyRecord $ directDependencyComponents cabal
+          Right cabal -> try @MyException $ local @Version (const compiler) $ localDependencyRecord $ directDependencies cabal
         pure (dependencies, known
           { cachedDependencies = Map.insert (compiler, name, version) dependencies (cachedDependencies known),
             cachedDependencyConditions = Map.insert (name, version) conditions (cachedDependencyConditions known),
@@ -1174,49 +1129,43 @@ tagDependencies :: (VersionedList, VersionedList) -> [(DepSrc, PackageName, Vers
 tagDependencies (depends, makeDepends) =
   [(src, name, range) | (src, deps) <- [(Run, depends), (Make, makeDepends)], (name, range) <- deps]
 
-requiredDependencies :: ExistingDependencies -> (VersionedList, VersionedList) -> VersionedList
-requiredDependencies existing parts =
-  [(name, range) | (src, name, range) <- tagDependencies parts, not $ existingDependencyFailure existing src name range]
+requiredDependencies :: ExistingFailures -> (VersionedList, VersionedList) -> VersionedList
+requiredDependencies existing (depends, makeDepends) =
+  filter ((`Set.notMember` existing) . fst) (depends <> makeDepends)
 
-existingDependencyFailure :: ExistingDependencies -> DepSrc -> PackageName -> VersionRange -> Bool
-existingDependencyFailure existing src dependency range = case Map.lookup (src, dependency) existing of
-  Just (baseline, Just installed) -> existingRangeFailure installed baseline range
-  Just (_, Nothing) -> True
-  Nothing -> False
-
-dependencyWasBroken :: Maybe (VersionedList, VersionedList) -> DependencyCache -> ExistingDependencies -> DepSrc -> PackageName -> VersionRange -> Bool
-dependencyWasBroken previous cache existing src dependency range = case cachedToolchain cache of
-  Nothing -> existingDependencyFailure existing src dependency range
-  Just _
-    | any (\(source, name, oldRange) -> source == src && name == dependency && asVersionIntervals oldRange == asVersionIntervals range)
-        (maybe [] tagDependencies previous) -> existingDependencyFailure existing src dependency range
-    | otherwise -> case Map.lookup (src, dependency) existing of
-        Just (baseline, Just installed) -> not $ withinRange installed baseline
-        Just (_, Nothing) -> True
-        Nothing -> False
+requiredRangesFor :: PlanEffects r => PackageName -> Version -> PackageName -> DependencyCache -> Sem r ([VersionRange], DependencyCache)
+requiredRangesFor owner version dependency cache = do
+  (parsed, loaded) <- loadDependencies owner version cache
+  (existing, known) <- existingDependencyFailures owner loaded
+  let ranges = case parsed of
+        Left _ -> []
+        Right parts -> [range | (name, range) <- requiredDependencies existing parts, name == dependency]
+  pure (ranges, known)
 
 -- Compare with the installed owner's metadata and installed dependency
 -- versions, never with candidates being explored in the current branch.
-existingDependencies :: PlanEffects r => PackageName -> DependencyCache -> Sem r (ExistingDependencies, DependencyCache)
-existingDependencies name cache = case Map.lookup name (cachedExistingDependencies cache) of
+existingDependencyFailures :: PlanEffects r => PackageName -> DependencyCache -> Sem r (ExistingFailures, DependencyCache)
+existingDependencyFailures name cache = case Map.lookup name (cachedExistingFailures cache) of
   Just existing -> pure (existing, cache)
   Nothing -> do
     current <- try @MyException $ currentVersion name
     compiler <- ask @Version
     (baseline, known) <- case current of
-      Right version -> loadDependencyComponentsWith compiler name version cache
+      Right version -> loadDependenciesWith compiler name version cache
       Left err -> pure (Left err, cache)
-    dependencies <- case baseline of
+    failures <- case baseline of
       Left _ -> pure []
-      Right DirectDependencies {directDepends, componentMakeDepends} ->
-        concat <$> forM (tagDependencies (directDepends, componentMakeDepends)) (\(src, dependency, range) -> do
+      Right (depends, makeDepends) ->
+        concat <$> forM (depends <> makeDepends) (\(dependency, range) -> do
           installed <- try @MyException $ currentVersion dependency
           pure $ case installed of
-            Right version -> [((src, dependency), (range, Just version))]
-            Left (PkgNotFound _) -> [((src, dependency), (range, cachedToolchain known >>= Map.lookup dependency . toolchainInstalled))]
+            Right version -> [dependency | not $ withinRange version range]
+            Left (PkgNotFound _) ->
+              let bundled = cachedToolchain known >>= Map.lookup dependency . toolchainInstalled
+               in [dependency | maybe True (not . (`withinRange` range)) bundled]
             _ -> [])
-    let existing = Map.fromListWith (\(range, installed) (other, _) -> (intersectVersionRanges range other, installed)) dependencies
-    pure (existing, known {cachedExistingDependencies = Map.insert name existing (cachedExistingDependencies known)})
+    let existing = Set.fromList failures
+    pure (existing, known {cachedExistingFailures = Map.insert name existing (cachedExistingFailures known)})
 
 localDependencyRecord :: Member DependencyRecord r => Sem r a -> Sem r a
 localDependencyRecord action = do
@@ -1298,7 +1247,6 @@ comparePlanRevisions original plan = do
 inspectRevision :: PlanEffects r => PlanResult -> PackageName -> Version -> DependencyCache -> Sem r (RevisionView, DependencyCache)
 inspectRevision plan owner version cache = do
   (parsed, known) <- loadDependencies owner version cache
-  compiler <- ask @Version
   case parsed of
     Left err -> pure (Left err, known)
     Right parts -> do
@@ -1308,13 +1256,10 @@ inspectRevision plan owner version cache = do
               | (src, dependency, range) <- tagDependencies parts,
                 candidate || isJust (planToolchain plan) || Map.member dependency (planVersions plan)
             ]
-      (existing, known') <- if candidate || isJust (planToolchain plan) then existingDependencies owner known else pure (Map.empty, known)
-      let previous = previousDependencies known' compiler owner version
+      (existing, known') <- existingDependencyFailures owner known
       checked <- forM (Map.toList ranges) $ \(key@(src, dependency), range) -> do
         actual <- try @MyException $ availableVersion known' (planVersions plan) dependency
-        let old = if candidate || isJust (planToolchain plan)
-              then dependencyWasBroken previous known' existing src dependency range
-              else maybe False (not . (`withinRange` range)) (Map.lookup dependency $ planInstalled plan)
+        let old = Set.member dependency existing
             (status, doc)
               | unknownCompilerTool known' dependency = ("unchecked tool", prettyWarning $ UncheckedCompilerTool owner dependency range)
               | otherwise = case actual of

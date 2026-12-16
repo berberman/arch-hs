@@ -13,16 +13,15 @@ module Distribution.ArchHs.RDepCheck
     reverseDependencyRanges,
     reverseDependencyRangesWithSkips,
     reverseDependencyRangesWithCandidates,
+    reverseDepFails,
     versionFailures,
   )
 where
 
 import Control.Monad (forM, unless)
 import Data.Either (partitionEithers)
-import Data.List (find)
 import qualified Data.Map.Strict as Map
-import Data.Maybe (catMaybes)
-import Distribution.ArchHs.Core
+import Distribution.ArchHs.DepCheck (directDependencies)
 import Distribution.ArchHs.Exception
 import Distribution.ArchHs.ExtraDB
 import Distribution.ArchHs.Hackage
@@ -115,7 +114,7 @@ reverseDependencyRangesWithCandidates candidates target = do
           | (PkgDesc {..}, src) <- reverseDeps,
             Map.notMember (toHackageName _name) candidates
         ]
-          <> [(toArchLinuxName name, Just version, [Make, Check, Run]) | (name, version) <- Map.toList candidates, name /= target]
+          <> [(toArchLinuxName name, Just version, []) | (name, version) <- Map.toList candidates, name /= target]
   results <-
     forM packages $ \(name, version, src) -> do
       eCabal <-
@@ -144,6 +143,10 @@ reverseDependencyPackages extra target =
   where
     aTarget = toArchLinuxName target
 
+-- One unmet requirement makes the whole dependent/target pair incompatible.
+reverseDepFails :: Maybe Version -> ReverseDep -> Bool
+reverseDepFails version = not . null . versionFailures version . reverseDepRanges
+
 versionFailures :: Maybe Version -> [(DepSrc, VersionRange)] -> [(DepSrc, VersionRange)]
 versionFailures Nothing _ = []
 versionFailures (Just version) result =
@@ -164,16 +167,17 @@ getDepVersion ::
   PackageName ->
   [DepSrc] ->
   Sem r [(DepSrc, VersionRange)]
-getDepVersion cabal name src = do
-  depsWithVersion <- getDepsWithVersion cabal
-  let (deps, makeDeps, checkDeps) = depsWithVersion
-      makeOrCheckDeps = makeDeps <> checkDeps
-  pure $
-    catMaybes
-      [ case s of
-          Check -> f makeOrCheckDeps
-          Make -> f makeOrCheckDeps
-          Run -> f deps
-        | s <- src,
-          let f xs = (_1 .~ s) <$> find ((== name) . fst) xs
-      ]
+getDepVersion cabal name sources = do
+  (depends, makeDepends) <- directDependencies cabal
+  -- Arch can list a package in only one category even when multiple Cabal
+  -- components constrain it. Use the Arch labels only for reporting.
+  let buildSources = case filter (/= Run) sources of
+        [] -> [Make]
+        labels -> labels
+  pure
+    [ (source, range)
+      | (labels, deps) <- [(buildSources, makeDepends), ([Run], depends)],
+        (dependency, range) <- deps,
+        dependency == name,
+        source <- labels
+    ]
