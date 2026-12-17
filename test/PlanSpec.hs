@@ -1,6 +1,6 @@
 {-# LANGUAGE TypeApplications #-}
 
-module PlanSpec (spec) where
+module PlanSpec (spec, runPlanDB) where
 
 import Control.Exception (bracket)
 import Control.Monad (forM_)
@@ -354,6 +354,17 @@ spec = describe "coordinated update planner" $ do
       output `shouldContain` "latest revision: <3 (ok)"
       output `shouldContain` "rdep: haskell-consumer Depends requires alpha <2"
 
+    it "keeps reverse checks and revision reports scoped to each target when adding an unchanged package" $ do
+      let specs range =
+            [ ("alpha", [], []),
+              ("bravo", [], [("2.0", [])]),
+              ("consumer", ["alpha"], [("1.0", lib ["alpha >=1", "bravo " <> range])])
+            ]
+      forM_ [False, True] $ \solve -> do
+        result <- runRevisionPlan solve [("alpha", Just "1.0"), ("bravo", Just "2.0")] (specs "<2") (specs "<3")
+        assertWorking result [("alpha", "1.0"), ("bravo", "2.0")]
+        length (Plan.planRevisionNotes result) `shouldBe` 0
+
     it "uses each revision's installed baseline to distinguish existing failures" $ do
       let specs baseline =
             [("alpha", ["bravo"], [("1.0", lib ["bravo " <> baseline]), ("2.0", lib ["bravo <2"])]), ("bravo", [], [("2.0", [])])]
@@ -624,9 +635,9 @@ spec = describe "coordinated update planner" $ do
     Plan.plansTried result `shouldSatisfy` (<= 40)
 
   forM_
-    [ ("test", ["test-suite checks", "  type: exitcode-stdio-1.0", "  main-is: Test.hs", "  build-depends: hedgehog <1"]),
-      ("setup", ["custom-setup", "  setup-depends: hedgehog <1"])
-    ] $ \(component, dependencies) ->
+    [ ("test", "CheckDepends", testSuite ["hedgehog <1"]),
+      ("setup", "MakeDepends", ["custom-setup", "  setup-depends: hedgehog <1"])
+    ] $ \(component, source, dependencies) ->
       it ("explains transitive " <> component <> " conflicts without adding partial-plan blockers") $ do
         result <- runPlan True [("alpha", Just "2.0")]
           [ ("alpha", [], [("2.0", lib ["plugin ==2.0"])]),
@@ -640,7 +651,7 @@ spec = describe "coordinated update planner" $ do
         length (Plan.planProblems result) `shouldBe` 1
         let notes = unlines $ show <$> Plan.planSearchNotes result
         notes `shouldContain` "Full-solution conflicts (not additional blockers in the partial plan):"
-        notes `shouldContain` "trial 2.0 MakeDepends requires hedgehog <1"
+        notes `shouldContain` ("trial 2.0 " <> source <> " requires hedgehog <1")
         notes `shouldContain` "Required through: alpha -> plugin -> stan -> trial -> hedgehog"
 
   it "retains both owners of incompatible propagated bounds" $ do
@@ -1010,6 +1021,17 @@ spec = describe "coordinated update planner" $ do
     length (Plan.planWarnings result) `shouldBe` 1
     show (Plan.prettyPlanResult result) `shouldContain` "rdep-old: haskell-consumer"
 
+  it "treats a previously missing reverse dependency as unmet without upgrading its owner" $ do
+    let (extra, raw) = fixture
+          [ ("alpha", [], [("2.0", lib ["bravo >=2"])]),
+            ("bravo", [], [("2.0", [])]),
+            ("consumer", ["bravo"], [("1.0", lib ["bravo <2"]), ("2.0", lib ["bravo <2"])])
+          ]
+        installed = Map.delete (toArchLinuxName $ name "bravo") extra
+    result <- runPlanDB True [("alpha", Just "2.0")] installed raw
+    assertWorking result [("alpha", "2.0"), ("bravo", "2.0")]
+    show (Plan.prettyPlanResult result) `shouldContain` "rdep-old: haskell-consumer Depends requires bravo <2"
+
   it "keeps a reverse dependent installed when one of its requirements already fails" $ do
     let specs =
           [ ("alpha", [], [("2.0", [])]),
@@ -1021,7 +1043,7 @@ spec = describe "coordinated update planner" $ do
       length (Plan.planWarnings result) `shouldBe` 2
       let output = show $ Plan.prettyPlanResult result
       output `shouldContain` "rdep-old: haskell-consumer Depends requires alpha <2"
-      output `shouldContain` "rdep-old: haskell-consumer MakeDepends requires alpha <1"
+      output `shouldContain` "rdep-old: haskell-consumer CheckDepends requires alpha <1"
 
   it "updates newly broken reverse dependencies alongside existing warnings" $ do
     result <- runPlan True [("alpha", Just "2.0")]
@@ -1664,9 +1686,10 @@ fixture specs =
       }
 
 runPlan :: Bool -> [(String, Maybe String)] -> Fixture -> IO Plan.PlanResult
-runPlan solve targets specs = do
-  let (extra, raw) = fixture specs
-  requireResult =<< runDB solve targets extra raw
+runPlan solve targets specs = uncurry (runPlanDB solve targets) $ fixture specs
+
+runPlanDB :: Bool -> [(String, Maybe String)] -> ExtraDB -> RawHackage.HackageDB -> IO Plan.PlanResult
+runPlanDB solve targets extra raw = requireResult =<< runDB solve targets extra raw
 
 capturePlanTrace :: Bool -> IO String
 capturePlanTrace debug = do

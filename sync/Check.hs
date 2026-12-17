@@ -56,6 +56,7 @@ check ::
 check gitVersions locations CheckOptions {..} = do
   extra <- ask @ExtraDB
   let providedByGHC = ghcProvidedPackages extra
+      reverseIndex = reverseDependencyIndex extra
   linked <- sortPackages optSort optReverse <$> linkedHaskellPackageDescs
   checked <-
     traverse
@@ -68,7 +69,7 @@ check gitVersions locations CheckOptions {..} = do
                   if null hackageVersions
                     then pure ([], [])
                     else do
-                      (newerVersions, skipped) <- checkNewerVersions optDepCheck hackageName archVersion hackageVersions
+                      (newerVersions, skipped) <- checkNewerVersions reverseIndex optDepCheck hackageName archVersion hackageVersions
                       pure ([(archName, _rawVersion desc, hackageName, archVersion, newerVersions)], skipped)
             _ -> pure ([], [])
       )
@@ -131,18 +132,19 @@ checkNewerVersions ::
       Embed IO
     ]
     r =>
+  ReverseIndex ->
   Bool ->
   PackageName ->
   Version ->
   [Version] ->
   Sem r ([NewerVersion], [SkippedReverseDep])
-checkNewerVersions False _ _ hackageVersions =
+checkNewerVersions _ False _ _ hackageVersions =
   pure ((\hackageVersion -> NewerVersion hackageVersion Nothing) <$> hackageVersions, [])
-checkNewerVersions True hackageName archVersion hackageVersions = do
-  (reverseDeps, skipped) <- reverseDependencyRangesWithSkips hackageName
-  current <- tryMaybe $ getCabalIncludingDeprecated hackageName archVersion >>= dependencyFailures
-  let existing = Set.fromList $ maybe [] (map dependencyFailureName) current
-      (broken, compatible) = partition (reverseDepFails $ Just archVersion) reverseDeps
+checkNewerVersions index True hackageName archVersion hackageVersions = do
+  (reverseDeps, skipped) <- reverseDependencyRangesFrom index Map.empty hackageName
+  current <- tryMaybe $ getCabalIncludingDeprecated hackageName archVersion >>= dependencyRanges
+  existing <- maybe (pure Set.empty) (installedFailures Map.empty) current
+  let (broken, compatible) = partition (reverseDepFails $ Just archVersion) reverseDeps
   newerVersions <-
     forM hackageVersions $ \hackageVersion -> do
       -- Candidates are already filtered by preferred versions. Parse the raw

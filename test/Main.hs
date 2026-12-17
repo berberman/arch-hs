@@ -33,7 +33,7 @@ import Distribution.ArchHs.Options (ParserResult (..), argument, defaultPrefs, e
 import Distribution.ArchHs.PP (AnsiStyle, Doc)
 import qualified Distribution.ArchHs.PkgBuild as PkgBuild
 import Distribution.ArchHs.PkgDesc (parseDescEntry)
-import Distribution.ArchHs.RDepCheck (DepSrc (..), ReverseDep (..))
+import Distribution.ArchHs.RDepCheck (DepSrc (..), ReverseDep (..), reverseDependencyIndex)
 import Distribution.ArchHs.Types
 import Distribution.CabalSpecVersion (cabalSpecLatest, showCabalSpecVersion)
 import qualified Distribution.Hackage.DB.Parsed as Hackage
@@ -47,6 +47,7 @@ import Distribution.Types.PackageName (PackageName, mkPackageName, unPackageName
 import Distribution.Types.Version (Version)
 import Distribution.Types.VersionRange (VersionRange, anyVersion)
 import GHC.IO.Handle (hDuplicate, hDuplicateTo)
+import qualified Plan
 import qualified PlanSpec
 import Polysemy (run, runM)
 import Polysemy.Error (runError)
@@ -211,6 +212,30 @@ main = hspec $ do
         Left err -> expectationFailure $ show err
       output `shouldContain` "rdep-old:"
       output `shouldContain` "is outside Depends range (<2)"
+
+    it "uses installed Cabal requirements missing from Arch metadata in coordinated checks" $ do
+      let (_, _, extra, target) = syncDepCheckDBs [] [("shared", [], "<1")]
+          shared = mkPackageName "shared"
+          targets = [(target, Just $ parseVersion "2.0"), (shared, Just $ parseVersion "2.0")]
+          entries =
+            [ ("Diff/2.0/Diff.cabal", B8.pack $ sourceCabal "Diff" "2.0"),
+              ("shared/1.0/shared.cabal", B8.pack $ sourceCabal "shared" "1.0" <> "  build-depends: Diff <2\n"),
+              ("shared/1.0/shared.cabal", B8.pack $ sourceCabal "shared" "1.0" <> "  build-depends: Diff <1\n"),
+              ("shared/2.0/shared.cabal", B8.pack $ sourceCabal "shared" "2.0" <> "  build-depends: Diff <2\n")
+            ]
+      withIndexEntries entries $ \path -> do
+        (latest, original) <- loadRawHackageRevisions (RDepCheck.checkPackages extra targets) path
+        (result, output) <- captureStdout $ runRdepTargets extra latest original targets
+        case result of
+          Right counts -> counts `shouldBe` RDepCheck.FailureCounts 0 1
+          Left err -> expectationFailure $ show err
+        let revisionLines = filter (isInfixOf "revision") $ lines output
+        length revisionLines `shouldBe` 2
+        head revisionLines `shouldContain` "rdep-old=1"
+        last revisionLines `shouldContain` "rdep=1"
+        plan <- PlanSpec.runPlanDB False [("Diff", Just "2.0"), ("shared", Just "2.0")] extra latest
+        Plan.planIsReady plan `shouldBe` True
+        show (Plan.prettyPlanResult plan) `shouldContain` "dep-old: shared requires Diff <2"
 
     it "compares candidate revisions and counts only the latest candidate's failures" $ do
       let (_, _, extra, target) = syncDepCheckDBs [] [("shared", [Run], "<2")]
@@ -824,12 +849,39 @@ main = hspec $ do
       output `shouldContain` "3.0 (blocked: rdep=1)"
       output `shouldNotContain` "rdep-old="
 
-    it "classifies all failing ranges of a reverse dependency together" $ do
+    it "retains other installed failures when a dependency has an unreadable version" $ do
+      let (hackage, raw, base, target) = syncDepCheckDBsWithVersions
+            [("1.0", ["bravo <1", "charlie"]), ("2.0", ["bravo <1"])] []
+          desc package version = (base Map.! toArchLinuxName target) {_name = package, _version = version}
+          bravo = toArchLinuxName $ mkPackageName "bravo"
+          charlie = toArchLinuxName $ mkPackageName "charlie"
+          extra = Map.insert bravo (desc bravo "1.0") $ Map.insert charlie (desc charlie "1.0a") base
+      output <- runSyncDepCheckDBs True (hackage, raw, extra, target)
+      output `shouldContain` "2.0 (existing: dep-old=1)"
+      plan <- PlanSpec.runPlanDB False [("Diff", Just "2.0")] extra raw
+      Plan.planIsReady plan `shouldBe` True
+      show (Plan.prettyPlanResult plan) `shouldContain` "dep-old: Diff requires bravo <1"
+
+    it "counts a shared setup and test bound once when classifying the whole pair" $ do
       output <- runSyncDepCheck True [] [("both", [Run], "<2"), ("both", [Make, Check], "<1")]
-      output `shouldContain` "2.0 (existing: rdep-old=3)"
+      output `shouldContain` "2.0 (existing: rdep-old=2)"
       output `shouldContain` "rdep-old: haskell-both Depends requires <2"
       output `shouldContain` "rdep-old: haskell-both MakeDepends requires <1"
-      output `shouldContain` "rdep-old: haskell-both CheckDepends requires <1"
+      output `shouldNotContain` "rdep-old: haskell-both CheckDepends requires <1"
+
+    it "counts distinct setup and test bounds once each in all three commands" $ do
+      let dbs@(_, raw, extra, target) = syncDepCheckDBs [] [("both", [Make], "<2"), ("both", [Check], "<1.5")]
+      output <- runSyncDepCheckDBs True dbs
+      output `shouldContain` "2.0 (blocked: rdep=2)"
+      output `shouldContain` "rdep: haskell-both MakeDepends requires <2"
+      output `shouldContain` "rdep: haskell-both CheckDepends requires <1.5"
+      (result, _) <- captureStdout $ runRdepCheck extra raw (Just $ parseVersion "2.0") target
+      case result of
+        Right counts -> counts `shouldBe` RDepCheck.FailureCounts 2 0
+        Left err -> expectationFailure $ show err
+      plan <- PlanSpec.runPlanDB False [("Diff", Just "2.0")] extra raw
+      length (Plan.planProblems plan) `shouldBe` 2
+      show (Plan.prettyPlanResult plan) `shouldContain` "rdep: haskell-both CheckDepends requires Diff <1.5"
 
     it "keeps the warning when an update fixes setup but breaks runtime for the same package" $ do
       output <- runSyncDepCheck True [] [("both", [Run], "<2"), ("both", [Make], ">=2")]
@@ -865,18 +917,18 @@ main = hspec $ do
     it "counts all failing sources as existing if any source already failed" $ do
       let reverseDep =
             ReverseDep (toArchLinuxName $ mkPackageName "both")
-              [(Run, parseRange "<2"), (Make, parseRange "<1"), (Check, parseRange "<1")]
+              [(Run, parseRange "<2"), (Make, parseRange "<1"), (Check, parseRange "<1.5")]
           (doc, counts) = RDepCheck.checkReverseDep (Just (parseVersion "1.0", parseVersion "2.0")) reverseDep
       counts `shouldBe` RDepCheck.FailureCounts 0 3
       show doc `shouldContain` "rdep-old: 2.0 is outside Depends range (<2)"
       show doc `shouldContain` "rdep-old: 2.0 is outside MakeDepends range (<1)"
-      show doc `shouldContain` "rdep-old: 2.0 is outside CheckDepends range (<1)"
+      show doc `shouldContain` "rdep-old: 2.0 is outside CheckDepends range (<1.5)"
 
     it "uses the current extra version and totals failures across reverse dependencies" $ do
       let (_, raw, extra, name) = syncDepCheckDBs [] [("new", [Run], "<2"), ("old", [Make, Check], "<1")]
       result <- runRdepCheck extra raw (Just $ parseVersion "2.0") name
       case result of
-        Right counts -> counts `shouldBe` RDepCheck.FailureCounts 1 2
+        Right counts -> counts `shouldBe` RDepCheck.FailureCounts 1 1
         Left err -> expectationFailure $ show err
 
     it "drops existing failures when the candidate satisfies the range" $ do
@@ -1785,7 +1837,7 @@ runSyncDepCheckDBs verbose (hackage, raw, extra, name) = do
       . runReader extra
       $ do
         versions <- getNewerVersions name currentVersion
-        (checked, skipped) <- Sync.checkNewerVersions True name currentVersion versions
+        (checked, skipped) <- Sync.checkNewerVersions (reverseDependencyIndex extra) True name currentVersion versions
         pure (show $ Sync.prettyNewerVersions Map.empty verbose (toArchLinuxName name) "1.0-7" name currentVersion checked Map.empty, length skipped)
   case result of
     Right (output, skipped) -> do
@@ -1831,7 +1883,8 @@ syncDepCheckDBsWithVersions candidates reverseDeps =
           | (sources, range) <- ranges,
             (include, body) <-
               [ (Run `elem` sources, ["library", "  build-depends: Diff " <> range]),
-                (Make `elem` sources || Check `elem` sources, ["custom-setup", "  setup-depends: Diff " <> range])
+                (Make `elem` sources, ["custom-setup", "  setup-depends: Diff " <> range]),
+                (Check `elem` sources, ["test-suite checks", "  type: exitcode-stdio-1.0", "  main-is: Test.hs", "  build-depends: Diff " <> range])
               ],
             include
         ]

@@ -14,6 +14,8 @@ module Distribution.ArchHs.ExtraDB
     loadExtraDB,
     isInExtra,
     versionInExtra,
+    currentVersion,
+    installedVersion,
     getPkgDesc,
 #ifdef ALPM
     loadExtraDBFFI,
@@ -154,6 +156,20 @@ isInExtra name = ask @ExtraDB >>= \db -> return $ toArchLinuxName name `Map.memb
 -- If the package does not exist, 'PkgNotFound' will be thrown.
 versionInExtra :: (HasMyName n, Members [ExtraEnv, WithMyErr] r) => n -> Sem r ArchLinuxVersion
 versionInExtra name = _version <$> getPkgDesc name
+
+currentVersion :: Members '[ExtraEnv, WithMyErr] r => PackageName -> Sem r Version
+currentVersion name = do
+  raw <- versionInExtra $ if name == "ghc" then ArchLinuxName "ghc" else toArchLinuxName name
+  maybe (throw $ VersionNoParse raw) pure $ simpleParsec raw
+
+-- An unreadable version is different from a package missing from the repository.
+installedVersion :: Members '[ExtraEnv, WithMyErr] r => PackageName -> Sem r (Maybe Version)
+installedVersion name = do
+  found <- try @MyException $ currentVersion name
+  case found of
+    Right version -> pure $ Just version
+    Left (PkgNotFound _) -> pure Nothing
+    Left err -> throw err
 
 -- | Get the description of a repository package or compiler-provided library.
 -- If the package does not exist, 'PkgNotFound' will be thrown.

@@ -15,7 +15,9 @@ The changelog is available [on GitHub][2].
 
 - Classify direct and reverse dependency failures by package pair across runtime, setup, build and test requirements in `arch-hs-sync`, `arch-hs-plan` and `arch-hs-rdepcheck`, while still reporting each failing range
 
-- Check all Cabal component bounds on a reverse dependency target in `arch-hs-sync` and `arch-hs-rdepcheck`, including bounds hidden by the dependency category in [extra]
+- Check reverse dependencies separately for each target in sync, plan and rdepcheck. Count each distinct Cabal bound once, even when [extra] lists the dependency in multiple categories
+
+- Compare coordinated upgrades against the installed Cabal requirements even when [extra] omits the dependency. Treat missing packages as unmet and keep unrelated failures when a version is unreadable
 
 - Print `bumppkg <pkgbase> <newversion> 0` for each planned Arch package base before `dorebuild` in `arch-hs-plan`
 

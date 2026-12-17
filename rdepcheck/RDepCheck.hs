@@ -3,12 +3,13 @@
 {-# LANGUAGE RecordWildCards #-}
 {-# LANGUAGE TypeApplications #-}
 
-module RDepCheck (FailureCounts (..), check, checkTargets, checkReverseDep, checkReverseDepRevisions, printRdepcheckResult) where
+module RDepCheck (FailureCounts (..), checkPackages, check, checkTargets, checkReverseDep, checkReverseDepRevisions, printRdepcheckResult) where
 
 import Control.Monad (forM)
 import qualified Data.Map.Strict as Map
+import qualified Data.Set as Set
 import Distribution.ArchHs.Exception
-import Distribution.ArchHs.ExtraDB (versionInExtra)
+import Distribution.ArchHs.ExtraDB (currentVersion)
 import Distribution.ArchHs.Hackage (RawHackageDB)
 import Distribution.ArchHs.Internal.Prelude
 import Distribution.ArchHs.Name (toHackageName)
@@ -23,6 +24,23 @@ data FailureCounts = FailureCounts
     oldFailures :: Int
   }
   deriving stock (Eq, Show)
+
+coordinatedVersions :: [(PackageName, Maybe Version)] -> Map.Map PackageName Version
+coordinatedVersions [_] = Map.empty
+coordinatedVersions targets = Map.fromList [(name, version) | (name, Just version) <- targets]
+
+checkPackages :: ExtraDB -> [(PackageName, Maybe Version)] -> [(PackageName, Version)]
+checkPackages extra targets =
+  Map.toList candidates <>
+    [ (toHackageName name, version)
+      | name <- Set.toList owners,
+        Just desc <- [Map.lookup name extra],
+        Just version <- [simpleParsec $ _version desc]
+    ]
+  where
+    candidates = coordinatedVersions targets
+    index = reverseDependencyIndex extra
+    owners = Set.unions [reverseCheckOwners index candidates target | (target, _) <- targets]
 
 checkTargets ::
   Members
@@ -40,17 +58,18 @@ checkTargets ::
   [(PackageName, Maybe Version)] ->
   Sem r FailureCounts
 checkTargets revision0 targets = do
-  let candidates = Map.fromList [(target, version) | (target, Just version) <- targets, length targets > 1]
+  index <- reverseDependencyIndex <$> ask @ExtraDB
+  let candidates = coordinatedVersions targets
+  installedOwners <- Map.traverseWithKey (\name _ -> currentVersion name) candidates
   results <- forM targets $ \(target, mVersion) -> do
-    latest <- indexResults <$> reverseDependencyRangesWithCandidates candidates target
-    original <- indexResults <$> local @RawHackageDB (const revision0) (reverseDependencyRangesWithCandidates candidates target)
-    installed <- if Map.null candidates then pure latest else indexResults <$> reverseDependencyRangesWithSkips target
-    installedOriginal <- if Map.null candidates then pure original else indexResults <$> local @RawHackageDB (const revision0) (reverseDependencyRangesWithSkips target)
+    let revisions owners = do
+          let ranges = indexResults <$> reverseDependencyRangesFrom index owners target
+          (,) <$> ranges <*> local @RawHackageDB (const revision0) ranges
+    (latest, original) <- revisions candidates
+    (installed, installedOriginal) <- if candidates == installedOwners then pure (latest, original) else revisions installedOwners
     versions <- forM mVersion $ \candidate -> do
-      rawVersion <- versionInExtra target
-      case simpleParsec rawVersion of
-        Just current -> pure (current, candidate)
-        Nothing -> throw $ VersionNoParse rawVersion
+      current <- maybe (currentVersion target) pure $ Map.lookup target installedOwners
+      pure (current, candidate)
     let resultFor name = Map.findWithDefault (Left $ PkgNotFound name) name
         noRanges (Right dep) = null $ reverseDepRanges dep
         noRanges (Left _) = False
@@ -102,8 +121,11 @@ indexResults (checked, skipped) =
 
 checkReverseDep :: Maybe (Version, Version) -> ReverseDep -> (Doc AnsiStyle, FailureCounts)
 checkReverseDep versions dep =
-  let (docs, counts) = checkRanges (reverseDepFails (fst <$> versions) dep) (snd <$> versions) (reverseDepRanges dep)
+  let (docs, counts) = checkRanges (alreadyBroken versions dep) (snd <$> versions) (reverseDepRanges dep)
    in (vsep $ reverseDepHeader (reverseDepName dep) : docs, counts)
+
+alreadyBroken :: Maybe (Version, Version) -> ReverseDep -> Bool
+alreadyBroken versions dep = maybe False (\(current, _) -> reverseDepFails (Just current) dep) versions
 
 checkReverseDepRevisions ::
   Maybe (Version, Version) ->
@@ -136,7 +158,7 @@ checkReverseDepRevisionsWithHeader header (installed, installedOriginal) version
         snd $ resultDetails latestOld latest
       )
   where
-    installedFailure = either (const False) (reverseDepFails $ fst <$> versions)
+    installedFailure = either (const False) (alreadyBroken versions)
     latestOld = installedFailure installed
     originalOld = installedFailure installedOriginal
 

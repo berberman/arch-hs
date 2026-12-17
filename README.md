@@ -542,7 +542,9 @@ $ arch-hs-rdepcheck aeson 3.0 text
 
 Results are combined by reverse dependency: each dependent package appears once, with the ranges and revision comparisons labeled by target. The final counts combine all targets, and newly unmet ranges for any target cause a non-zero exit status.
 
-Candidate versions form one upgrade set. When both a dependent and its dependency are upgraded, the dependent's candidate Cabal metadata supplies the ranges, including newly added dependencies. The comparison still uses the installed pair to identify existing failures, even if a requirement moved between components. Revision comparisons use the corresponding revisions of the candidate and installed versions.
+For each target, `arch-hs-rdepcheck`, `arch-hs-sync` and `arch-hs-plan` use [extra] to find installed reverse dependencies. They check all Cabal requirements on that target and count each distinct range once. The label comes from the Cabal component. When several components share a range, `Depends` takes precedence over `MakeDepends`, then `CheckDepends`.
+
+Candidate versions form one upgrade set. When both a dependent and its dependency are upgraded, the commands compare their installed and candidate Cabal requirements even if [extra] omits the dependency. Revision comparisons use the corresponding revisions of the candidate and installed versions.
 
 When revisions differ, each revision's counts accompany its ranges:
 
@@ -661,7 +663,7 @@ haskell-aeson in [extra] has version 2.2.3.0, but linked aeson in Hackage has ne
 
 `dep` counts newly unmet direct dependency ranges, including new or tightened upper bounds. If the installed package already had an unmet requirement on the same dependency, each failing candidate range counts as `dep-old`. The comparison uses the dependency's package name across runtime, setup, build and test requirements.
 
-Each candidate is compared with the installed version's latest Cabal revision, even if that version is deprecated. Dependencies removed or satisfied by the candidate are not counted. If the installed version's metadata cannot be read or checked, direct dependency failures remain blocking.
+Each candidate is compared with the installed version's latest Cabal revision, even if that version is deprecated. Dependencies removed or satisfied by the candidate are not counted. A missing dependency counts as unmet. An unreadable dependency version prevents establishing an existing failure for that pair alone. If the installed package's Cabal metadata cannot be read, direct dependency failures remain blocking.
 
 Candidates with only existing direct or reverse dependency failures are shown in yellow as `existing: dep-old=N, rdep-old=M`, omitting zero counts. Candidates with newly unmet direct or reverse dependency ranges are shown in red as `blocked`, with existing failures counted separately when present. Existing failure warnings do not establish build compatibility.
 
