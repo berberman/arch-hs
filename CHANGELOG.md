@@ -3,7 +3,7 @@
 `arch-hs` uses [PVP Versioning][1].
 The changelog is available [on GitHub][2].
 
-## Unreleased
+## 0.16.5
 
 - Warn about language editions and extensions unsupported by the target GHC in `arch-hs-sync check --depcheck` and `arch-hs-plan`, including source pragmas in cached Git and Mercurial releases
 
