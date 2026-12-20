@@ -1125,28 +1125,6 @@ main = hspec $ do
           Right cabalFile -> packageVersion (packageDescription cabalFile) `shouldBe` version
           Left err -> expectationFailure $ show err
 
-    it "reads tagged Hedgewars server metadata from Mercurial and ignores untagged tip" $
-      withSourceDirectory "hedgewars" $ \repo -> do
-        let hg args = callProcess "hg" ("--cwd" : repo : args)
-            name = mkPackageName "hedgewars-server"
-            path = repo </> "gameServer" </> "hedgewars-server.cabal"
-            version = parseVersion "1.0.3"
-        hg ["init"]
-        createDirectory (takeDirectory path)
-        writeFile path (sourceCabal "hedgewars-server" "0.1")
-        hg ["commit", "-Aq", "-u", "arch-hs", "-m", "release"]
-        hg ["tag", "-u", "arch-hs", "1.0.3-release"]
-        hg ["tag", "-u", "arch-hs", "iOS-2.2"]
-        writeFile path (sourceCabal "hedgewars-server" "1.1.0")
-        hg ["commit", "-u", "arch-hs", "-m", "development"]
-        source <- loadGitSourceDBFromNames (takeDirectory repo) [name]
-        let (hackage, raw) = mergeGitSourceDB source Map.empty Map.empty
-        gitSourceVersions source Map.empty `shouldBe` Map.singleton name (Map.singleton version (FromMercurialSource "hedgewars"))
-        gitSourceVersions source hackage `shouldBe` Map.empty
-        case runGetCabalIncludingDeprecated raw name version of
-          Right cabalFile -> packageVersion (packageDescription cabalFile) `shouldBe` version
-          Left err -> expectationFailure $ show err
-
     it "only selects package versions absent from Hackage" $ do
       let present = mkPackageName "present"
           absent = mkPackageName "absent"

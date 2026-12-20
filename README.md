@@ -347,8 +347,7 @@ when a package or exact version is absent from Hackage. The corresponding
 
 Each `.cabal` file supplies its package name. All packages in a tag use the
 tag's numeric version, ignoring an optional `v` prefix and `-release` suffix.
-Other tags are skipped. For example, `hedgewars` supplies `hedgewars-server`
-version `1.0.3` from the Mercurial tag `1.0.3-release`.
+Tags without a numeric version are skipped.
 
 If a tagged file declares a newer `cabal-version` than the local parser supports,
 arch-hs retries it in memory using the highest supported specification. It warns
