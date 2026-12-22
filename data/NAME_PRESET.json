@@ -24,6 +24,7 @@
   "dhall-lsp-server": "dhall-lsp-server",
   "dhall-yaml": "dhall-yaml",
   "elm-compiler": "elm",
+  "ghcup": "ghcup",
   "git-annex": "git-annex",
   "git-repair": "git-repair",
   "gitit": "gitit",

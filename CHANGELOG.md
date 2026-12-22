@@ -7,6 +7,8 @@ The changelog is available [on GitHub][2].
 
 - Remove the obsolete Hedgewars Haskell package mapping
 
+- Recognize `ghcup` as a Haskell package
+
 ## 0.16.5
 
 - Warn about language editions and extensions unsupported by the target GHC in `arch-hs-sync check --depcheck` and `arch-hs-plan`, including source pragmas in cached Git and Mercurial releases
