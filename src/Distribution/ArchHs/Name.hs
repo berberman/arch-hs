@@ -26,7 +26,7 @@
 -- may have @haskell-@ prefix already, or the case is irregular, thus we have to a name preset, @NAME_PRESET.json@, manually.
 -- Once a package distributed to archlinux, whose name conform to above-mentioned situation, the name preset should be upgraded correspondingly.
 --
--- @NAME_PRESET.json@ will be loaded during the compilation, generating haskell code to be called in runtime.
+-- At runtime, @NAME_PRESET.json@ is loaded from GitHub Raw and falls back to the copy embedded during compilation when fetching or parsing fails.
 --
 -- Converting a archlinux extra name to hackage name following these steps:
 --
@@ -57,9 +57,18 @@ import qualified Data.Map.Strict as Map
 import qualified Data.Set as Set
 import Data.String (IsString, fromString)
 import Distribution.ArchHs.Internal.NamePresetLoader
+  ( NamePreset,
+    isPresetExtra,
+    loadEmbeddedPreset,
+    loadNamePreset,
+    lookupExtraToHackage,
+    lookupHackageToExtra,
+    mkNamePreset,
+  )
 import Distribution.ArchHs.Internal.Prelude
 import Distribution.ArchHs.Local
 import Distribution.ArchHs.Types
+import System.IO.Unsafe (unsafePerformIO)
 
 -- | The representation of a package name.
 data NameRep
@@ -68,23 +77,22 @@ data NameRep
   | -- | hackage style
     HackageRep
 
-$(loadNamePreset)
+embeddedNamePresetP :: NamePreset
+embeddedNamePresetP = mkNamePreset . Map.fromList $ $(loadEmbeddedPreset)
+
+{-# NOINLINE namePresetP #-}
+namePresetP :: NamePreset
+namePresetP = unsafePerformIO $ loadNamePreset embeddedNamePresetP
 
 -- | Convert a name from extra representation to hackage representation, according to the name preset.
 -- If the preset doesn't contain this mapping rule, the function will return 'Nothing'.
--- This function is generated from @NAME_PRESET.json@
 extraToHackageP :: MyName 'ArchLinuxRep -> Maybe (MyName 'HackageRep)
+extraToHackageP (MyName name) = MyName <$> lookupExtraToHackage namePresetP name
 
 -- | Convert a name from hackage representation to archlinux extra representation, according to the name preset.
 -- If the preset doesn't contain this mapping rule, the function will return 'Nothing'.
---
--- This function is generated from @NAME_PRESET.json@
 hackageToExtraP :: MyName 'HackageRep -> Maybe (MyName 'ArchLinuxRep)
-
--- | Extra haskell packages of in the name preset.
---
--- This function is generated from @NAME_PRESET.json@
-extraListP :: [MyName 'ArchLinuxRep]
+hackageToExtraP (MyName name) = MyName <$> lookupHackageToExtra namePresetP name
 
 -- | A general package name representation.
 -- It has a phantom @a@, which indexes this name.
@@ -173,7 +181,10 @@ resolvePackageName name
 -- i.e. it is in @preset@ or has @haskell-@ prefix.
 -- Attention: There is no guarantee that the package exists in hackage.
 isHaskellPackage :: ArchLinuxName -> Bool
-isHaskellPackage (toArchLinuxRep -> rep) = rep `elem` extraListP || "haskell-" `isPrefixOf` unsafeUnMyName rep
+isHaskellPackage (toArchLinuxRep -> rep) =
+  isPresetExtra namePresetP name || "haskell-" `isPrefixOf` name
+  where
+    name = unsafeUnMyName rep
 
 -- | Check if a package is GHC or GHC Libs
 

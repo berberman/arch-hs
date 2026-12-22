@@ -446,6 +446,8 @@ With `--no-skip-missing`, `arch-hs` will try to package if the dependent of this
 
 ## [Name preset](https://github.com/berberman/arch-hs/blob/master/data/NAME_PRESET.json)
 
+When a command first resolves a package name, it logs and fetches `data/NAME_PRESET.json` from GitHub Raw, falling back to the copy embedded in the installed binary if the request or JSON parsing fails. Changes merged to the preset on `master` are therefore picked up without a new release; the embedded copy serves as the fallback.
+
 `arch-hs`, `arch-hs-plan`, `arch-hs-diff`, and `arch-hs-rdepcheck` accept either Hackage or Arch package names for targets and `--flag` assignments. You can mix both forms in the same command:
 
 ```sh
@@ -466,7 +468,7 @@ To distribute a haskell package to archlinux, the name of package should be chan
 
 However, it's not enough to prefix the string with `haskell-` and transform to lower case; in some special situations, the hackage name
 may have `haskell-` prefix already, or the case is irregular, thus we have to a name preset manually. Once a package distributed to archlinux,
-whose name conform to above-mentioned situation, the name preset should be upgraded correspondingly.
+whose name conform to above-mentioned situation, the name preset should be upgraded correspondingly. Update `data/NAME_PRESET.json` on `master` to make the mapping available immediately; update the embedded copy when it should also be available as an offline fallback.
 
 ## Diff
 
