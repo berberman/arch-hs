@@ -122,6 +122,7 @@ library
 
   other-modules:
     Distribution.ArchHs.Internal.NamePresetLoader
+    Distribution.ArchHs.Internal.NamePresetTH
     Paths_arch_hs
 
 executable arch-hs

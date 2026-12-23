@@ -11,6 +11,8 @@ The changelog is available [on GitHub][2].
 
 - Fetch the package name preset from GitHub Raw and fall back to the embedded preset when fetching or parsing fails
 
+- Fix the ALPM-enabled build by isolating Template Haskell preset loading from runtime ALPM FFI dependencies
+
 ## 0.16.5
 
 - Warn about language editions and extensions unsupported by the target GHC in `arch-hs-sync check --depcheck` and `arch-hs-plan`, including source pragmas in cached Git and Mercurial releases

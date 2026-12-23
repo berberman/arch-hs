@@ -59,12 +59,12 @@ import Data.String (IsString, fromString)
 import Distribution.ArchHs.Internal.NamePresetLoader
   ( NamePreset,
     isPresetExtra,
-    loadEmbeddedPreset,
     loadNamePreset,
     lookupExtraToHackage,
     lookupHackageToExtra,
     mkNamePreset,
   )
+import Distribution.ArchHs.Internal.NamePresetTH (loadEmbeddedPreset)
 import Distribution.ArchHs.Internal.Prelude
 import Distribution.ArchHs.Local
 import Distribution.ArchHs.Types
