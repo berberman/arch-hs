@@ -3,7 +3,7 @@
 `arch-hs` uses [PVP Versioning][1].
 The changelog is available [on GitHub][2].
 
-## Unreleased
+## 0.16.6
 
 - Remove the obsolete Hedgewars Haskell package mapping
 
